@@ -327,14 +327,20 @@ def score_search_area(
         s['rank'] = i + 1
 
     print(f"Auto Search: Top {len(top)} candidates identified.")
+    return top
+
+
 def _calculate_gss_capacity(voltage_str) -> int:
     """Estimates MW hosting capacity based on voltage tags from OSM."""
     if not voltage_str:
         return 50  # Default conservative estimate
     try:
-        # Handle cases like "220000;132000" or "220 kV"
-        main_v = str(voltage_str).split(';')[0].split(' ')[0]
+        # Handle cases like "220000;132000", "220 kV", or "220kV".
+        normalized = str(voltage_str).split(';')[0].strip().lower()
+        main_v = normalized.replace("kv", "").strip()
         v = float(main_v)
+        if v <= 1000:
+            v *= 1000
         if v >= 765000: return 2000
         if v >= 400000: return 1000
         if v >= 220000: return 500
@@ -345,40 +351,86 @@ def _calculate_gss_capacity(voltage_str) -> int:
     except:
         return 50
 
+def _parse_max_voltage_kv(voltage_str: str) -> float:
+    """Extracts the highest voltage in kV from OSM voltage tags like '400000', '220000;132000', '33 kV'."""
+    if not voltage_str:
+        return 0
+    max_v = 0
+    for part in str(voltage_str).replace(",", ";").split(";"):
+        normalized = part.strip().lower().replace("kv", "").strip()
+        try:
+            v = float(normalized)
+            # If value is small, assume it's already in kV (e.g., '132' vs '132000')
+            if v < 1000:
+                v *= 1000
+            max_v = max(max_v, v)
+        except ValueError:
+            continue
+    return max_v / 1000  # Return in kV
+
+
 def get_all_substations_in_area(lat: float, lon: float, radius_m: int) -> list:
-    """Fetches all substations in the region ONCE to avoid duplicate Overpass queries."""
+    """
+    Fetches only utility-grade transmission substations (≥33kV) suitable for
+    power evacuation. Excludes distribution, minor, and private substations.
+    """
+    import requests
+    OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+    MIN_VOLTAGE_KV = 33  # Minimum voltage for evacuation-grade GSS
     try:
-        api = overpy.Overpass()
+        print(f"Backend: Scanning for evacuation-grade GSS around ({lat}, {lon}), radius {radius_m}m...")
+        # Query only transmission/sub_transmission substations, exclude distribution
         query = f"""
-        [out:json][timeout:25];
+        [out:json][timeout:30];
         (
-          node["power"="substation"](around:{radius_m},{lat},{lon});
-          way["power"="substation"](around:{radius_m},{lat},{lon});
-          relation["power"="substation"](around:{radius_m},{lat},{lon});
+          node["power"="substation"]["substation"!="distribution"]["substation"!="minor_distribution"](around:{radius_m},{lat},{lon});
+          way["power"="substation"]["substation"!="distribution"]["substation"!="minor_distribution"](around:{radius_m},{lat},{lon});
+          relation["power"="substation"]["substation"!="distribution"]["substation"!="minor_distribution"](around:{radius_m},{lat},{lon});
         );
         out center tags;
         """
-        result = api.query(query)
+        response = requests.post(
+            OVERPASS_URL,
+            data=query,
+            headers={
+                "Content-Type": "text/plain; charset=utf-8",
+                "User-Agent": "land_discovery_agent_v1",
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        elements = response.json().get("elements", [])
+        print(f"Backend: Overpass returned {len(elements)} raw substation features.")
+        
         all_features = []
-        for node in result.nodes:
-            v_val = node.tags.get('voltage', '')
+        for el in elements:
+            el_lat = el.get("lat") or (el.get("center", {}) or {}).get("lat")
+            el_lon = el.get("lon") or (el.get("center", {}) or {}).get("lon")
+            if el_lat is None or el_lon is None:
+                continue
+            tags = el.get("tags", {})
+            
+            # Skip private/industrial substations
+            operator = (tags.get("operator", "") + " " + tags.get("owner", "")).lower()
+            if any(skip in operator for skip in ["private", "factory", "plant", "campus"]):
+                continue
+            
+            v_val = tags.get("voltage", "")
+            voltage_kv = _parse_max_voltage_kv(v_val)
+            
+            # Only include substations ≥33kV (evacuation-grade)
+            if voltage_kv < MIN_VOLTAGE_KV and v_val:
+                continue
+            
             all_features.append({
-                'name': node.tags.get('name', 'Unnamed Substation'),
-                'lat': float(node.lat),
-                'lon': float(node.lon),
-                'voltage': v_val,
-                'capacity_mw': _calculate_gss_capacity(v_val)
+                "name": tags.get("name", "Unnamed GSS"),
+                "lat": float(el_lat),
+                "lon": float(el_lon),
+                "voltage": f"{int(voltage_kv)} kV" if voltage_kv else "Unknown",
+                "capacity_mw": _calculate_gss_capacity(v_val),
             })
-        for way in result.ways:
-            if hasattr(way, 'center_lat') and way.center_lat:
-                v_val = way.tags.get('voltage', '')
-                all_features.append({
-                    'name': way.tags.get('name', 'Unnamed Substation'),
-                    'lat': float(way.center_lat),
-                    'lon': float(way.center_lon),
-                    'voltage': v_val,
-                    'capacity_mw': _calculate_gss_capacity(v_val)
-                })
+        
+        print(f"Backend: {len(all_features)} evacuation-grade GSS found (≥{MIN_VOLTAGE_KV}kV).")
         return all_features
     except Exception as e:
         print(f"Error fetching bulk substations: {e}")
@@ -396,9 +448,10 @@ def get_candidate_substation(lat: float, lon: float, preferred_name: str = None,
         if pre_fetched_subs is not None:
             all_features = pre_fetched_subs
         else:
+            print(f"Backend: Searching for candidate substation within {radius_m}m of ({lat}, {lon})...")
             api = overpy.Overpass()
             query = f"""
-            [out:json][timeout:5];
+            [out:json][timeout:10];
             (
               node["power"="substation"](around:{radius_m},{lat},{lon});
               way["power"="substation"](around:{radius_m},{lat},{lon});
@@ -407,6 +460,7 @@ def get_candidate_substation(lat: float, lon: float, preferred_name: str = None,
             out center tags;
             """
             result = api.query(query)
+            print(f"Backend: Substation query returned {len(result.nodes) + len(result.ways)} features.")
 
             all_features = []
             for node in result.nodes:

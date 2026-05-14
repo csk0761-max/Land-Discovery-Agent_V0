@@ -1,53 +1,260 @@
 import os
 import io
+import json
 import requests
 import datetime
 import textwrap
 from PIL import Image
-from google import genai
+from openai import OpenAI
 from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor
+from typing import List, Dict, Any
+import base64
+from contextlib import suppress
 
-# Import our custom Earth Engine tools
-from tools import get_ee_geometry, get_region_slope, get_land_cover_details, get_solar_and_wind_data, get_environmental_risk, get_grid_proximity_proxy, get_satellite_image_url, get_location_details, get_nearest_substation, calculate_financial_roi, get_layer_thumbnail_url
-from revenue_tools import get_polygon_owner_info
+# Import our parcel analysis tools
+from tools import calculate_polygon_area_acres, get_region_slope, get_land_cover_details, get_solar_and_wind_data, get_environmental_risk, get_grid_proximity_proxy, get_satellite_image_url, get_location_details, get_nearest_substation, calculate_financial_roi, get_layer_thumbnail_url, get_esg_environmental_baseline
 import rag_manager
+
 
 load_dotenv()
 
-# Configure Google GenAI Client
+# Configure OpenAI Client
 import os
 from dotenv import load_dotenv
 load_dotenv()
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+
+
+def _missing_openai_key_message() -> str:
+    return (
+        "Error generating report: OPENAI_API_KEY is not set. "
+        "Add it to `Land Discovery Agent/.env` before running AI analysis."
+    )
+
+REPORT_LAYER_NAMES = {
+    'land_cover': 'ESA WorldCover Land Classification',
+    'slope': 'USGS SRTM Terrain Slope',
+    'surface_water': 'JRC Global Surface Water Occurrence',
+    'ndvi': 'MODIS NDVI Vegetation Index',
+    'nighttime_lights': 'NOAA VIIRS Nighttime Lights',
+    'solar_ghi': 'ECMWF ERA5 Solar GHI Heatmap',
+    'protected_areas': 'WCMC WDPA Protected Areas Boundaries',
+}
+
+SNAPSHOT_LAYER_NAMES = {
+    'land_cover': 'Land Cover — ESA WorldCover 10m',
+    'slope': 'Terrain Slope — USGS SRTM',
+    'surface_water': 'Surface Water Occurrence — JRC',
+    'ndvi': 'Vegetation Index (NDVI) — MODIS 2023',
+    'nighttime_lights': 'Nighttime Lights — NOAA VIIRS 2023',
+    'solar_ghi': 'Solar GHI — ECMWF ERA5-Land 2023',
+    'protected_areas': 'Protected Areas — WCMC WDPA',
+}
+
+
+def _bounded_score(value: float) -> int:
+    return max(0, min(100, round(value)))
+
+
+def _compute_project_suitability_score(slope: float, ghi: float, env_risk: bool, land_type: str, area_acres: float) -> int:
+    score = 100
+    score -= min(40, slope * 4)
+    score += min(15, max(0, (ghi - 4.5) * 10))
+    if env_risk:
+        score -= 35
+    if land_type in {"forest", "water", "wetland", "built-up"}:
+        score -= 25
+    elif land_type == "barren":
+        score += 10
+    if area_acres < 250:
+        score -= 15
+    return _bounded_score(score)
+
+
+def build_parcel_analysis_context(
+    *,
+    lat: float,
+    lon: float,
+    area_acres: float,
+    slope: float,
+    land_type: str,
+    has_forest: bool,
+    ghi: float,
+    wind: float,
+    env_risk: bool,
+    grid_dist: float,
+    img_url: str,
+    slope_heatmap: str,
+    solar_heatmap: str,
+    land_cover_map: str,
+    gss_info: str,
+    substation_dist: str,
+    resource_data: dict,
+    roi_data: dict,
+    location_details: dict,
+    esg_data: dict,
+):
+    return {
+        "site": {
+            "coordinates": {"lat": lat, "lon": lon},
+            "location": location_details.get("full_address", "Unknown Location"),
+            "jurisdiction": {
+                "village": location_details.get("village", "Unknown Village"),
+                "tehsil": location_details.get("tehsil", "Unknown Tehsil"),
+                "district": location_details.get("district", "Unknown District"),
+                "state": location_details.get("state", "Unknown State"),
+            },
+            "area_acres": area_acres,
+        },
+        "technical": {
+            "slope_deg": round(slope, 2),
+            "land_type": land_type,
+            "has_forest": has_forest,
+            "solar_ghi_kwh_m2_day": round(ghi, 2),
+            "wind_speed_m_s": round(wind, 2),
+            "solar_resource_source": resource_data.get("source"),
+            "solar_resource_detail": resource_data.get("source_detail"),
+            "solar_resource_period": resource_data.get("period"),
+            "solar_resource_basis": resource_data.get("spatial_basis"),
+            "solar_resource_tier": resource_data.get("bankability_tier"),
+            "environmental_risk": env_risk,
+            "grid_proximity_proxy_km": grid_dist,
+            "substation_reference": gss_info or substation_dist,
+            "project_suitability_score": _compute_project_suitability_score(
+                slope, ghi, env_risk, land_type, area_acres
+            ),
+        },
+        "financial": {
+            "estimated_capacity_mw": roi_data.get("capacity_mw"),
+            "estimated_annual_yield_mwh": roi_data.get("annual_yield_mwh"),
+            "estimated_annual_yield_mwh_p75": roi_data.get("annual_yield_mwh_p75"),
+            "estimated_annual_yield_mwh_p90": roi_data.get("annual_yield_mwh_p90"),
+            "estimated_capex_cr": roi_data.get("capex_cr"),
+            "estimated_annual_revenue_lakhs": roi_data.get("revenue_annual_lakhs"),
+            "simple_payback_years": roi_data.get("payback_years"),
+            "simple_payback_years_p90": roi_data.get("payback_years_p90"),
+            "specific_yield_kwh_kw_year": roi_data.get("specific_yield_kwh_kw_year"),
+            "net_capacity_factor_pct": roi_data.get("net_capacity_factor_pct"),
+            "resource_source": roi_data.get("resource_source"),
+            "resource_period": roi_data.get("resource_period"),
+            "bankability_tier": roi_data.get("bankability_tier"),
+            "losses_assumption": roi_data.get("losses_assumption", {}),
+            "currency": roi_data.get("currency", "INR"),
+        },
+        "raster_assets": {
+            "satellite_image_url": img_url,
+            "slope_heatmap_url": slope_heatmap,
+            "solar_heatmap_url": solar_heatmap,
+            "land_cover_map_url": land_cover_map,
+        },
+
+        "esg_baseline": {
+            "us_aqi": esg_data.get("us_aqi", "N/A"),
+            "european_aqi": esg_data.get("european_aqi", "N/A"),
+            "pm10_ug_m3": esg_data.get("pm10", "N/A"),
+            "pm2_5_ug_m3": esg_data.get("pm2_5", "N/A"),
+            "carbon_monoxide_ug_m3": esg_data.get("carbon_monoxide", "N/A"),
+            "nitrogen_dioxide_ug_m3": esg_data.get("nitrogen_dioxide", "N/A"),
+        },
+    }
+
+
+def build_parcel_report_prompt(context: dict, current_time_str: str) -> str:
+    facts_json = json.dumps(context, indent=2)
+    site = context["site"]
+    technical = context["technical"]
+    financial = context["financial"]
+    raster_assets = context["raster_assets"]
+    esg = context.get("esg_baseline", {})
+
+
+
+    return textwrap.dedent(f"""
+    # Pre-Construction Investment Diligence Report
+    **Generated On:** {current_time_str} | **Reference Context:** {site['location']}
+
+    You are a **Technical Commercial Engineer** evaluating this land parcel for a utility-scale renewable energy project. Your objective is to provide a highly detailed, engineering-grade, non-generic feasibility assessment. Use the deterministic parcel-analysis facts below as your absolute source of truth. Do not invent measurements or metrics. Provide highly granular, site-specific commentary on topographical challenges, transmission line routing complexities, and civil CAPEX estimates. Format your entire response in highly professional, PDF-ready Markdown, using clean tables, bullet points, and bold KPIs.
+
+    ## STRUCTURED ANALYSIS FACTS
+    ```json
+    {facts_json}
+    ```
+
+    ## REQUIRED OUTPUT STRUCTURE
+
+    ### 1. Investment Thesis & Go/No-Go Decision
+    Provide a decisive investment summary. Classify the site as **Bankable**, **Speculative**, or **Uninvestable**. Base this on the risk-adjusted return profile, highlighting the primary driver for this decision (e.g., exceptional solar resource, prohibitively steep terrain, or grid proximity).
+
+    ### 2. Core Asset Parametrics
+    Create a clean, two-column Markdown table summarizing the technical baseline (Area, Slope, Land Type, Solar GHI, Wind Speed).
+
+    ### 3. Debt Financing & Yield Analysis (P50 vs P90)
+    Discuss the site's revenue stability for debt-carrying capacity (DSCR feasibility). Contrast the Equity Base Case (P50 Yield) against the Lender Downside Case (P90 Yield).
+
+    ### 4. CAPEX & OPEX Implications
+    Analyze how the specific terrain slope (`{technical['slope_deg']}`) and grid distance (`{technical['substation_reference']}`) impact standard generic CAPEX assumptions (e.g., civil works blowout risk, extended transmission lines).
+
+    ### 5. ESG & Green Financing Eligibility
+    Tie the environmental baseline (AQI, PM2.5, NO2) to Equator Principles or green financing eligibility. Flag any ESG risks that might deter institutional investors.
+
+    ### 6. Investment Risk & Mitigation Register
+    Create a Markdown table with columns: **Risk Category** | **Observation** | **Financial Impact** | **Mitigation Strategy**. Include Grid Risk, Land/Topography Risk, and ESG Risk.
+
+    ### 7. Satellite & Topographical Observations
+    You MUST embed the 4 provided visual reference images EXACTLY as they are formatted in the VISUAL REFERENCES section. Do not alter the image URLs. Below the embedded images, provide your topographical observations and visual context analysis.
+
+    ## NON-NEGOTIABLE GROUNDING RULES
+    - Use `project_suitability_score` ({technical['project_suitability_score']}) as the suitability score baseline.
+    - Explicitly use these measured values:
+      Slope: `{technical['slope_deg']}`°, GHI: `{technical['solar_ghi_kwh_m2_day']}`, Wind: `{technical['wind_speed_m_s']}`, Area: `{site['area_acres']}` acres.
+
+    ## VISUAL REFERENCES (Include these images exactly as written)
+    - ![Satellite Image]({raster_assets['satellite_image_url']})
+    - ![Slope Heatmap]({raster_assets['slope_heatmap_url']})
+    - ![Solar Heatmap]({raster_assets['solar_heatmap_url']})
+    - ![Land Cover Map]({raster_assets['land_cover_map_url']})
+
+    ## FINANCIAL VALUES TO UTILIZE
+    - Capacity: {financial['estimated_capacity_mw']} MW
+    - Yield (P50): {financial['estimated_annual_yield_mwh']} MWh | Yield (P75): {financial['estimated_annual_yield_mwh_p75']} MWh | Yield (P90): {financial['estimated_annual_yield_mwh_p90']} MWh
+    - CAPEX: ₹{financial['estimated_capex_cr']} Cr
+    - Annual Revenue: ₹{financial['estimated_annual_revenue_lakhs']} Lakhs
+    - Specific Yield: {financial['specific_yield_kwh_kw_year']} kWh/kW/year
+    - Payback (P50): {financial['simple_payback_years']} Years | Payback (P90): {financial['simple_payback_years_p90']} Years
+    - Bankability Tier: {financial['bankability_tier']}
+
+    ## ESG / ENVIRONMENTAL QUALITY BASELINE
+    - US AQI: {esg.get('us_aqi', 'N/A')}
+    - PM 2.5: {esg.get('pm2_5_ug_m3', 'N/A')} µg/m³
+    - PM 10: {esg.get('pm10_ug_m3', 'N/A')} µg/m³
+    """)
 
 
 def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: list = None, custom_prompt: str = None, selected_layers: list = None, layer_thumbnails: dict = None, gss_info: str = None) -> str:
     """
-    1. Compiles metrics from GEE tools (supporting dynamic polygon areas).
+    1. Compiles metrics from open-data tools (supporting dynamic polygon areas).
     2. Downloads satellite thumbnail.
     3. Passes data + Image to Gemini Vision LLM.
     """
     try:
+        if not os.environ.get("OPENAI_API_KEY"):
+            return _missing_openai_key_message()
+
         if polygon and len(polygon) > 2:
-            import ee
-            geom = get_ee_geometry(lat, lon, polygon)
-            computed_area = geom.area().getInfo() / 4046.86
+            computed_area = calculate_polygon_area_acres(polygon)
             area_acres = round(computed_area, 2)
             print(f"Agent: Scanning custom polygon area ({area_acres} acres)...")
         else:
             print(f"Agent: Scanning radial area at ({lat}, {lon}) for {area_acres} acres...")
             
-        print(" -> Fetching GIS and Infrastructure data concurrently...")
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        print(" -> Fetching parcel intelligence from open data sources...")
+        with ThreadPoolExecutor(max_workers=16) as executor:
             fut_slope = executor.submit(get_region_slope, lat, lon, 30, polygon)
-            fut_land = executor.submit(get_land_cover_details, lat, lon, polygon)
             fut_weather = executor.submit(get_solar_and_wind_data, lat, lon, polygon)
-            fut_env = executor.submit(get_environmental_risk, lat, lon, polygon)
-            fut_grid = executor.submit(get_grid_proximity_proxy, lat, lon, polygon)
             fut_img = executor.submit(get_satellite_image_url, lat, lon, area_acres, polygon)
             fut_loc = executor.submit(get_location_details, lat, lon)
-            fut_revenue = executor.submit(get_polygon_owner_info, lat, lon, area_acres, 'Chhattisgarh')
+            fut_esg = executor.submit(get_esg_environmental_baseline, lat, lon)
             
             # Fetch Heatmaps (New)
             fut_slope_img = executor.submit(get_layer_thumbnail_url, 'slope', lat, lon, area_acres, polygon)
@@ -55,14 +262,21 @@ def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: li
             fut_cover_img = executor.submit(get_layer_thumbnail_url, 'land_cover', lat, lon, area_acres, polygon)
 
             if not gss_info:
-                fut_sub = executor.submit(get_nearest_substation, lat, lon)
+                fut_sub = None
 
             slope = fut_slope.result()
-            land_type, has_forest = fut_land.result()
-            ghi, wind = fut_weather.result()
-            env_risk = fut_env.result()
-            grid_dist = fut_grid.result()
+            resource_data = fut_weather.result()
+            ghi = resource_data.get("ghi_kwh_m2_day", 0.0)
+            wind = resource_data.get("wind_speed_m_s", 0.0)
             img_url = fut_img.result()
+            location_details = fut_loc.result()
+            location_string = location_details.get('full_address', 'Unknown Location')
+            esg_data = fut_esg.result()
+
+            # Overpass-backed heuristics are run sequentially to avoid public API rate limits.
+            land_type, has_forest = get_land_cover_details(lat, lon, polygon)
+            env_risk = get_environmental_risk(lat, lon, polygon)
+            grid_dist = get_grid_proximity_proxy(lat, lon, polygon)
             
             # Heatmap URLs
             slope_heatmap = fut_slope_img.result().get('thumbnailUrl', '')
@@ -70,15 +284,12 @@ def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: li
             land_cover_map = fut_cover_img.result().get('thumbnailUrl', '')
 
             if not gss_info:
-                substation_dist = fut_sub.result()
+                substation_dist = get_nearest_substation(lat, lon)
             else:
                 substation_dist = "Provided by UI"
             
             # calculate ROI
-            roi_data = calculate_financial_roi(lat, lon, area_acres, ghi)
-            location_details = fut_loc.result()
-            location_string = location_details.get('full_address', 'Unknown Location')
-            revenue_data = fut_revenue.result()
+            roi_data = calculate_financial_roi(lat, lon, area_acres, resource_data)
             
         print(" -> Extracted comprehensive GIS and Infrastructure data successfully.")
         
@@ -106,11 +317,11 @@ def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: li
             grid_intel = []
         
     except Exception as e:
-        return f"Error connecting to Google Earth Engine: {e}"
+        return f"Error extracting open-data parcel intelligence: {e}"
 
     # Vision Integration
     img_part = None
-    if img_url:
+    if img_url and not img_url.startswith("data:image/svg+xml"):
         print(" -> Downloading satellite patch for Gemini Vision inspection...")
         try:
             resp = requests.get(img_url, timeout=10)
@@ -120,124 +331,40 @@ def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: li
         except Exception as e:
             print(f"Warning: Failed to fetch vision image locally. ({e})")
 
-    print(f"\nAgent: All GIS data acquired. Analyzing with Gemini AI...")
+    print(f"\nAgent: All GIS data acquired. Analyzing with OpenAI...")
     
     current_time_str = datetime.datetime.now().strftime("%B %d, %Y at %I:%M %p")
-    prompt = textwrap.dedent(f"""
-    # Pre-Liminary Site Feasibility Report
-    **Generated On**: {current_time_str}
-    **Reference Context**: {location_string}
+    analysis_context = build_parcel_analysis_context(
+        lat=lat,
+        lon=lon,
+        area_acres=area_acres,
+        slope=slope,
+        land_type=land_type,
+        has_forest=has_forest,
+        ghi=ghi,
+        wind=wind,
+        env_risk=env_risk,
+        grid_dist=grid_dist,
+        img_url=img_url,
+        slope_heatmap=slope_heatmap,
+        solar_heatmap=solar_heatmap,
+        land_cover_map=land_cover_map,
+        gss_info=gss_info,
+        substation_dist=substation_dist,
+        resource_data=resource_data,
+        roi_data=roi_data,
+        location_details=location_details,
+        esg_data=esg_data,
+    )
 
-    ---
-
-    ## I. EXECUTIVE SUMMARY & STRATEGIC RECOMMENDATION
-    You are acting as a Senior GIS Consultant and Lead Project Developer for a multi-billion dollar renewable energy fund. Provide a high-level "Go/No-Go" summary based on a synthesis of topology, resource accessibility, and grid connectivity.
-    
-    ### 🏆 PROJECT SUITABILITY SCORE: [CALCULATED_SCORE]/100
-
-    ---
-
-    ## II. TECHNICAL PARAMETRIC DASHBOARD
-    | Metric Class | Measured Value | Risk Impact (🟢/🟡/🔴) | Technical Remark |
-    | :--- | :--- | :--- | :--- |
-    | **Slope (Avg)** | {slope:.2f}° | [SCORE] | Earth-moving complexity & racking limits |
-    | **Solar GHI** | {ghi:.2f} kWh/m²/d | [SCORE] | Potential yield vs regional benchmarks |
-    | **Wind Speed** | {wind:.2f} m/s | [SCORE] | Suitability for hybrid/wind projects |
-    | **Grid Proximity** | {gss_info or substation_dist} | [SCORE] | Transmission line Capex implication |
-    | **Land Cover** | {land_type} | [SCORE] | Permitting & forest clearance status |
-    | **Net Area** | {area_acres} Acres | [SCORE] | Modeled Capacity: {roi_data.get('capacity_mw')} MW |
-
-    ---
-
-    ## III. GEOSPATIAL HEATMAP GALLERY (RASTER ANALYTICS)
-    | 🗺️ Slope Heatmap (Roughness) | ☀️ Solar intensity (GHI) | 🌿 Land Cover Classification |
-    | :---: | :---: | :---: |
-    | ![{slope:.2f}° Slope]({slope_heatmap}) | ![{ghi:.2f} GHI]({solar_heatmap}) | ![{land_type}]({land_cover_map}) |
-    | *Blue = Flat, Red = Steep* | *Red = High Yield potential* | *Green = Forest, Yellow = Barren* |
-
-    ---
-
-    ## IV. SWOT ANALYSIS & COMPETITIVE RISK MATRIX
-    ### 1. SWOT Dashboard (2x2 Grid)
-    | STRENGTHS (Internal) | WEAKNESSES (Internal) |
-    | :--- | :--- |
-    | **S1**: [E.g., High GHI {ghi:.2f}] | **W1**: [E.g., Steep slope {slope:.2f}°] |
-    | **S2**: [E.g., Proximity to GSS] | **W2**: [E.g., Surface water flags] |
-    | **OPPORTUNITIES (External)** | **THREATS (External)** |
-    | **O1**: State RE Policy incentives | **T1**: Environmental/Forest litigation |
-    | **O2**: Local industry power demand | **T2**: Grid congestion (Host Capacity) |
-
-    ### 2. 3x3 Site Risk Matrix (Impact vs Probability)
-    | Risk ID | Probability | Impact | mitigation Strategy |
-    | :--- | :--- | :--- | :--- |
-    | **Topographical** | Low/Med/High | Low/Med/High | Tracking System Optimization |
-    | **Interconnection** | Low/Med/High | Low/Med/High | Preliminary GSS Feasibility |
-    | **Regulatory** | Low/Med/High | Low/Med/High | Village Tehsil Ownership Verification |
-
-    ---
-
-    ## V. FINANCIAL VIABILITY & ROI FORECAST (CONCEPTUAL)
-    *Based on standard Indian utility-scale solar benchmarks (₹4.5 Cr/MW and ₹2.5/unit PPA):*
-
-    - **Estimated Project Capacity**: {roi_data.get('capacity_mw')} MW (AC)
-    - **Estimated Annual Yield**: {roi_data.get('annual_yield_mwh', '0')} MWh
-    - **Estimated CAPEX**: ₹{roi_data.get('capex_cr', '0')} Cr
-    - **Estimated Annual Revenue**: ₹{roi_data.get('revenue_annual_lakhs', '0')} Lakhs
-    - **Simple Payback Period**: {roi_data.get('payback_years', '0')} Years
-    
-    *Provide a concise financial narrative here. Discuss LCOE potential based on resource density.*
-
-    ---
-
-    ## VI. SATELLITE IMAGE LOG & ANOMALY DETECTION
-    ![Satellite Inspection Patch]({img_url})
-    *(AI Inspection: Confirm land use matches {land_type}, detect houses/encroachment, and identify rock outcrops)*
-
-    ---
-    
-    ## VII. FORWARD-LOOKING ACTION PLAN (DEVELOPER NEXT STEPS)
-    1. **Pre-Construction**: Fine-grained contour mapping.
-    2. **Grid Application**: Secure "No-Objection Certificate" for {roi_data.get('capacity_mw')} MW at the nearest {gss_info or substation_dist}.
-    3. **Legal Check**: Cross-reference {lat}, {lon} with Village records in {location_details.get('village', 'Unknown Village')} Tehsil.
-
-    ---
-
-    ## VIII. REVENUE MAP & OWNERSHIP AUDIT (CADASTRAL)
-    *Note: This section summarizes the cadastral identity of the parcel based on the current revenue overlay.*
-    
-    - **Jurisdiction**: {location_details.get('village')}, {location_details.get('tehsil')}, {location_details.get('district')}
-    - **Official Record Portal**: {revenue_data.get('portal', 'Unknown Portal')}
-    - **Intersecting Survey / Khasra Numbers Found**: {revenue_data.get('total_khasras_found', 0)}
-    
-    ### Identified Khasra & Ownership Records
-    | Khasra No. | Registered Owner | Est. Area (Acres) | Land Classification |
-    | :--- | :--- | :--- | :--- |
-    {"\\n    ".join([f"| **{r['khasra_no']}** | {r['owner']} | {r['area_acres']:.2f} | {r['land_type']} |" for r in revenue_data.get('khasra_records', [])])}
-
-    - **Recommended Verification**: 
-        1. Compare satellite patch boundaries with superimposed Cadastral (Bhu Naksha) lines.
-        2. Verify the identity of registered owners listed above directly on the State Portal.
-        3. Confirm final land classification to determine conversion (CLU) feasibility.
-
-    ---
-    *Disclaimer: This AI-generated report is for preliminary feasibility screening only. GIS Raster analysis from GEE Dynamic World & Copernicus Digital Elevation Models.*
-    """)
+    prompt = build_parcel_report_prompt(analysis_context, current_time_str)
     
     if custom_prompt:
         prompt += f"\n\n### USER SPECIFIC DIRECTIVES\n**CRITICAL INSTRUCTION**: The user has provided the following specific custom instructions for this analysis. You MUST prioritize these instructions and tailor your entire report and recommendations to address them: \"{custom_prompt}\""
 
     if selected_layers:
-        LAYER_NAMES = {
-            'land_cover': 'ESA WorldCover Land Classification',
-            'slope': 'USGS SRTM Terrain Slope',
-            'surface_water': 'JRC Global Surface Water Occurrence',
-            'ndvi': 'MODIS NDVI Vegetation Index',
-            'nighttime_lights': 'NOAA VIIRS Nighttime Lights',
-            'solar_ghi': 'ECMWF ERA5 Solar GHI Heatmap',
-            'protected_areas': 'WCMC WDPA Protected Areas Boundaries',
-        }
-        layer_names_str = ', '.join([LAYER_NAMES.get(l, l) for l in selected_layers])
-        prompt += f"\n\n### ENHANCED LAYER ANALYSIS REQUEST\nThe user has specifically activated the following GEE data layers on the map for this analysis: **{layer_names_str}**.\nFor EACH of these layers, you MUST dedicate a specific paragraph in the `Comprehensive Risk Analysis` section discussing the implications of that dataset for THIS specific parcel. Make these paragraphs detailed and developer-actionable."
+        layer_names_str = ', '.join([REPORT_LAYER_NAMES.get(l, l) for l in selected_layers])
+        prompt += f"\n\n### ENHANCED LAYER ANALYSIS REQUEST\nThe user has specifically activated the following open-data analytical layers on the map for this analysis: **{layer_names_str}**.\nFor EACH of these layers, you MUST dedicate a specific paragraph in the `Comprehensive Risk Analysis` section discussing the implications of that dataset for THIS specific parcel. Make these paragraphs detailed and developer-actionable."
 
     if past_feedback:
         feedback_str = "\n".join([f"- **Expert Context**: {fb['context']}\n  **Rule/Correction**: {fb['correction']}" for fb in past_feedback])
@@ -245,39 +372,235 @@ def agent_evaluate_parcel(lat: float, lon: float, area_acres: float, polygon: li
 
     if grid_intel:
         intel_str = "\n".join([f"- {item['intelligence']}" for item in grid_intel])
-        prompt += f"\n\n### 🔒 PROPRIETARY GRID INTELLIGENCE (DATA MOAT)\n**CRITICAL INSIDER KNOWLEDGE**: Proprietary feasibility notes for substation '{gss_name}':\n{intel_str}\n\nYou MUST heavily highlight this insider knowledge in the Executive Summary and decisively alter your Interconnection Risk matrix based on this data. This overrides basic GEE metrics."
+        prompt += f"\n\n### 🔒 PROPRIETARY GRID INTELLIGENCE (DATA MOAT)\n**CRITICAL INSIDER KNOWLEDGE**: Proprietary feasibility notes for substation '{gss_name}':\n{intel_str}\n\nYou MUST heavily highlight this insider knowledge in the Executive Summary and decisively alter your Interconnection Risk matrix based on this data. This overrides basic screening metrics."
 
     try:
-        contents = [prompt]
-        if img_part:
-            contents.append(img_part)
+        messages = [{"role": "user", "content": prompt}]
+        # We intentionally skip sending the base64 vision payload to OpenAI to drastically
+        # reduce API latency. The AI relies entirely on the precise numerical telemetry 
+        # (slope, elevation, land cover) provided in the prompt's JSON block to write its analysis.
             
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=contents,
-        )
-        report_text = f"![Auxilium Logo](/auxilium-logo.svg)\n\n" + response.text
+        import time
+        max_retries = 4
+        for attempt in range(max_retries):
+            try:
+                if attempt > 0:
+                    print(f"Agent: Retrying report generation (attempt {attempt+1}/{max_retries})...")
+                    
+                response = client.chat.completions.create(
+                    model='gpt-4o-mini',
+                    messages=messages,
+                    timeout=120.0
+                )
+                report_text = f"![Auxilium Logo](/auxilium-logo.svg)\n\n" + response.choices[0].message.content
+                break
+            except Exception as e:
+                err_str = str(e)
+                if ("503" in err_str or "429" in err_str) and attempt < max_retries - 1:
+                    import re
+                    match = re.search(r'retry in (\d+(?:\.\d+)?)s', err_str)
+                    wait_time = int(float(match.group(1))) + 2 if match else 3 ** attempt
+                    if wait_time > 15:
+                        raise e # Too long to block connection, let outer block return Markdown UI
+                    print(f"OpenAI API error ({err_str[:40]}), retrying in {wait_time} seconds...")
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    raise e
 
         # Append layer map snapshots section if thumbnails were provided
         if layer_thumbnails:
-            LAYER_NAMES = {
-                'land_cover': 'Land Cover — ESA WorldCover 10m',
-                'slope': 'Terrain Slope — USGS SRTM',
-                'surface_water': 'Surface Water Occurrence — JRC',
-                'ndvi': 'Vegetation Index (NDVI) — MODIS 2023',
-                'nighttime_lights': 'Nighttime Lights — NOAA VIIRS 2023',
-                'solar_ghi': 'Solar GHI — ECMWF ERA5-Land 2023',
-                'protected_areas': 'Protected Areas — WCMC WDPA',
-            }
-            snapshots_section = "\n\n---\n## 📸 GEE Layer Map Snapshots\n*The following satellite and geospatial layer images were captured at the parcel boundary for reference.*\n"
+            snapshots_section = "\n\n---\n## 📸 Open-Data Layer Snapshots\n*The following analytical layer snapshots were attached at the parcel boundary for reference.*\n"
             for layer_id, thumb_url in layer_thumbnails.items():
-                label = LAYER_NAMES.get(layer_id, layer_id)
+                label = SNAPSHOT_LAYER_NAMES.get(layer_id, layer_id)
                 snapshots_section += f"\n### {label}\n![{label}]({thumb_url})\n"
             report_text += snapshots_section
 
         return report_text
     except Exception as e:
+        import re
+        err_str = str(e)
+        if "429" in err_str:
+            match = re.search(r'retry in (\d+(?:\.\d+)?)s', err_str)
+            delay = int(float(match.group(1))) + 1 if match else 60
+            return f"### ⏳ OpenAI API Rate Limit Reached\n\nThe AI provider's free-tier token quota has momentarily been exceeded by the complexity of the boundaries. \n\n**Action required: Please wait ~{delay} seconds** and click Analyze again."
+        elif "503" in err_str:
+            return f"### 🌐 OpenAI API Server Overloaded\n\nThe OpenAI backend servers are currently experiencing global high demand (503 error).\n\nSpikes are usually temporary. **Action required: Please wait 10-20 seconds** and click Analyze again."
         return f"Error generating report: {e}"
+
+
+def agent_chat_with_records(records: List[Dict[str, Any]], question: str) -> str:
+    """
+    Analyzes verified revenue records (scraped from portals) and answers a user question.
+    """
+    if not records:
+        return "No records available for analysis. Please run the scraper first."
+
+    planned_link_fields = _plan_link_fields_for_question(question)
+    enriched_records, used_links = _enrich_records_with_link_content(records, planned_link_fields)
+    plan_summary = _build_reasoning_plan_summary(question, enriched_records, used_links)
+    record_context = json.dumps(enriched_records, indent=2)
+    prompt = textwrap.dedent(f"""
+        # Revenue Record Analysis Operation
+        **Operation Context**: You are acting as the Auxilium Land Diligence Agent. Your job is to review the scraped revenue records, inspect only the relevant record links when needed, and answer the user's question in a natural, analyst-like voice.
+
+        ## STEP 1: QUESTION PLAN
+        {plan_summary}
+
+        ## REQUIRED RESPONSE FORMAT
+        Return your answer in exactly these three sections:
+        1. `Step 1: what it planned`
+        2. `Step 2: which links it opened`
+        3. `Step 3: final answer`
+        Keep each section concise, factual, and grounded in the records and any inspected link evidence.
+        Sound like a careful person reviewing land records, not like a template or a bot.
+        Use plain language. Avoid repetitive phrasing like "based on the available data" unless it is genuinely necessary.
+
+        ## SCRAPED RECORDS (SOURCE OF TRUTH)
+        ```json
+        {record_context}
+        ```
+
+        ## USER QUESTION
+        "{question}"
+
+        ## OPERATIONAL GUIDELINES
+        1. Base your answer EXCLUSIVELY on the provided records and any link evidence included below.
+        2. If the user asks for a summary, provide a Go/No-Go diligence snapshot focusing on ownership type (Government vs Private), area discrepancies, and missing documents (Nakshe/PII).
+        3. If records are missing critical links (like map_url or digitally_signed_khasra_pii_url), flag these as "Document Gaps".
+        4. Be direct but human. It is okay to say "I checked", "I found", or "this looks like". Use Markdown (bullet points, bold text) for readability.
+        5. If the information is not in the records or link evidence, state that it is not available in the currently fetched portal data.
+
+        ## FORMATTING
+        - Use standard Markdown headings.
+        - Highlight "Government / Revenue" ownership flags in **bold red** (simulated via text) or with a clear Warning label.
+        - Do not over-format. Keep the answer readable and human.
+    """)
+
+    try:
+        response = client.chat.completions.create(
+            model='gpt-4o-mini',
+            messages=[
+                {"role": "system", "content": "You are a careful land-record analyst. Write naturally, avoid robotic phrasing, and cite only the evidence you actually inspected."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        answer = response.choices[0].message.content
+        return _normalize_chat_answer(answer, question, used_links)
+    except Exception as e:
+        return f"AI Agent Error: {e}"
+
+
+def _plan_link_fields_for_question(question: str) -> List[str]:
+    q = (question or "").lower()
+    if any(term in q for term in ["map", "naksha", "boundary", "location", "where"]):
+        return ["map_url"]
+    if any(term in q for term in ["deed", "sale deed", "registry", "pंजी", "registr", "mutation", "owner", "father", "title"]):
+        return ["deed_details_url", "digitally_signed_khasra_pii_url", "digitally_signed_khatauni_bi_url"]
+    if any(term in q for term in ["pii", "khatauni", "holding", "area", "acre", "hectare", "survey", "khasra", "land"]):
+        return ["digitally_signed_khasra_pii_url", "digitally_signed_khatauni_bi_url"]
+    if any(term in q for term in ["report", "log", "details", "full", "verify", "evidence"]):
+        return ["log_report_url", "napix_details_url", "deed_details_url"]
+    return []
+
+
+def _build_reasoning_plan_summary(question: str, enriched_records: List[Dict[str, Any]], used_links: List[str]) -> str:
+    if used_links:
+        link_mode = f"I checked these record links with Playwright: {', '.join(used_links)}."
+    else:
+        link_mode = "I did not need to open any record links; the extracted records were enough."
+    return (
+        f"1. Understand what the user is asking: {question}\n"
+        f"2. Check the useful record evidence: {link_mode}\n"
+        f"3. Pull the answer together from {len(enriched_records)} record(s) and keep it practical."
+    )
+
+
+def _append_used_links_section(answer: str, used_links: List[str]) -> str:
+    if not used_links:
+        return answer
+    links_md = "\n".join(f"- {link}" for link in used_links)
+    if "Links Used" in (answer or ""):
+        return answer
+    return f"{answer}\n\n### Links Used\n{links_md}"
+
+
+def _normalize_chat_answer(answer: str, question: str, used_links: List[str]) -> str:
+    if not answer:
+        answer = ""
+    sections = {
+        "Step 1: what it planned": "",
+        "Step 2: which links it opened": "",
+        "Step 3: final answer": "",
+    }
+    if "Step 1: what it planned" in answer and "Step 2: which links it opened" in answer and "Step 3: final answer" in answer:
+        return _append_used_links_section(answer, used_links)
+
+    link_lines = "\n".join(f"- {link}" for link in used_links) if used_links else "- No links were needed for this answer."
+    fallback = textwrap.dedent(f"""
+        ### Step 1: what it planned
+        I reviewed the ownership records and opened only the record links that matched the question.
+
+        ### Step 2: which links it opened
+        {link_lines}
+
+        ### Step 3: final answer
+        {answer.strip() or 'I could not pull a useful answer from the available records.'}
+    """).strip()
+    return fallback
+
+
+def _enrich_records_with_link_content(records: List[Dict[str, Any]], allowed_fields: List[str]) -> tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Pulls readable evidence from record URLs using Playwright when available.
+    Keeps the original record fields and adds a `link_evidence` section.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return records
+
+    url_fields = allowed_fields or []
+
+    def fetch_page_evidence(url: str) -> Dict[str, str]:
+        if not url or url == "#":
+            return {"url": url, "title": "", "text": ""}
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                with suppress(Exception):
+                    page.wait_for_load_state("networkidle", timeout=5000)
+                title = ""
+                text = ""
+                with suppress(Exception):
+                    title = page.title()
+                with suppress(Exception):
+                    text = page.locator("body").inner_text(timeout=5000)
+                browser.close()
+                return {
+                    "url": url,
+                    "title": title[:300],
+                    "text": text[:6000],
+                }
+        except Exception as exc:
+            return {"url": url, "error": str(exc)}
+
+    enriched: List[Dict[str, Any]] = []
+    used_links: List[str] = []
+    for record in records:
+        link_evidence: Dict[str, Dict[str, str]] = {}
+        for field in url_fields:
+            url = str(record.get(field) or "").strip()
+            if url and url != "#":
+                link_evidence[field] = fetch_page_evidence(url)
+                used_links.append(url)
+        enriched_record = dict(record)
+        if link_evidence:
+            enriched_record["link_evidence"] = link_evidence
+        enriched.append(enriched_record)
+    return enriched, list(dict.fromkeys(used_links))
 
 if __name__ == "__main__":
     lat1, lon1 = 27.0238, 71.9213 

@@ -1,5 +1,6 @@
 import React, { useState, useCallback } from 'react';
 import { Layers, Eye, EyeOff, FileText, Loader, Camera, X } from 'lucide-react';
+import { apiUrl } from './api';
 import './LayerControlPanel.css';
 
 const AVAILABLE_LAYERS = [
@@ -94,7 +95,7 @@ export default function LayerControlPanel({ lat, lon, area, onLayersChange }) {
         setLayerStates(prev => ({ ...prev, [layerId]: { ...prev[layerId], loading: true, error: null } }));
         try {
             const params = new URLSearchParams({ lat, lon, area_acres: area });
-            const res = await fetch(`http://localhost:8000/layers/${layerId}/tile-url?${params}`);
+            const res = await fetch(apiUrl(`/layers/${layerId}/tile-url?${params}`));
             const data = await res.json();
             if (!res.ok || data.detail) throw new Error(data.detail || 'Failed to load layer');
             setLayerStates(prev => {
@@ -128,7 +129,7 @@ export default function LayerControlPanel({ lat, lon, area, onLayersChange }) {
         setLayerStates(prev => ({ ...prev, [layerId]: { ...prev[layerId], inReport: true, thumbLoading: true } }));
         try {
             const params = new URLSearchParams({ lat, lon, area_acres: area });
-            const res = await fetch(`http://localhost:8000/layers/${layerId}/thumbnail?${params}`);
+            const res = await fetch(apiUrl(`/layers/${layerId}/thumbnail?${params}`));
             const data = await res.json();
             if (!res.ok || data.detail) throw new Error(data.detail || 'Failed to fetch thumbnail');
             setLayerStates(prev => {
@@ -157,7 +158,7 @@ export default function LayerControlPanel({ lat, lon, area, onLayersChange }) {
             <div className="layer-panel-header" onClick={() => setIsOpen(!isOpen)}>
                 <div className="layer-panel-title">
                     <Layers size={18} color="var(--primary)" />
-                    <span>GEE Data Layers</span>
+                    <span>Open Data Layers</span>
                     <div className="layer-badges">
                         {activeCount > 0 && <span className="badge-active-count">{activeCount} live</span>}
                         {reportCount > 0 && <span className="badge-report-count">{reportCount} in report</span>}
@@ -236,7 +237,7 @@ export default function LayerControlPanel({ lat, lon, area, onLayersChange }) {
                                 {state.inReport && state.thumbLoading && (
                                     <div className="layer-thumbnail-loading">
                                         <Loader size={14} className="spin-icon" />
-                                        <span>Capturing map snapshot from GEE…</span>
+                                        <span>Capturing open-data snapshot…</span>
                                     </div>
                                 )}
                             </div>

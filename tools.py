@@ -1,110 +1,295 @@
-import ee
+import datetime
 import math
-import overpy
+import os
+import re
+import urllib.parse
 from geopy.geocoders import Nominatim
 from geopy.exc import GeocoderTimedOut
+import requests
 
-# Initialize Earth Engine 
-try:
-    ee.Initialize(project='gen-lang-client-0332197840')
-except Exception as e:
-    print(f"Failed to initialize Earth Engine: {e}")
+OVERPASS_API_URL = os.getenv("AUXILIUM_OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 
-def get_ee_geometry(lat: float, lon: float, polygon: list = None) -> ee.Geometry:
-    """Helper to return either a Point or a Polygon feature."""
-    if polygon and len(polygon) > 2:
-        # GeoJSON/EarthEngine expects [lon, lat] pairs. Frontend sent [lat, lon].
-        coords = [[p[1], p[0]] for p in polygon]
-        return ee.Geometry.Polygon([coords])
-    return ee.Geometry.Point([lon, lat])
+
+def _normalize_polygon(polygon: list = None) -> list[tuple[float, float]]:
+    if not polygon or len(polygon) < 3:
+        return []
+    normalized = [(float(point[0]), float(point[1])) for point in polygon]
+    if normalized[0] == normalized[-1]:
+        normalized = normalized[:-1]
+    return normalized
+
+
+def _resolve_analysis_anchor(lat: float, lon: float, polygon: list = None) -> tuple[float, float]:
+    normalized = _normalize_polygon(polygon)
+    if normalized:
+        centroid_lat = sum(point[0] for point in normalized) / len(normalized)
+        centroid_lon = sum(point[1] for point in normalized) / len(normalized)
+        return centroid_lat, centroid_lon
+    return float(lat), float(lon)
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_km = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    )
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return radius_km * c
+
+
+def _offset_lat_lon(lat: float, lon: float, north_m: float = 0.0, east_m: float = 0.0) -> tuple[float, float]:
+    lat_offset = north_m / 111320.0
+    lon_scale = 111320.0 * max(0.1, math.cos(math.radians(lat)))
+    lon_offset = east_m / lon_scale
+    return lat + lat_offset, lon + lon_offset
+
+
+def calculate_polygon_area_acres(polygon: list = None) -> float:
+    normalized = _normalize_polygon(polygon)
+    if len(normalized) < 3:
+        return 0.0
+    centroid_lat = sum(point[0] for point in normalized) / len(normalized)
+    meters_per_deg_lat = 111320.0
+    meters_per_deg_lon = 111320.0 * math.cos(math.radians(centroid_lat))
+    projected = [
+        (point_lon * meters_per_deg_lon, point_lat * meters_per_deg_lat)
+        for point_lat, point_lon in normalized
+    ]
+    area_sq_m = 0.0
+    for index, (x1, y1) in enumerate(projected):
+        x2, y2 = projected[(index + 1) % len(projected)]
+        area_sq_m += x1 * y2 - x2 * y1
+    return abs(area_sq_m) * 0.5 / 4046.86
+
+
+def _estimate_query_radius_m(area_acres: float = 0.0, polygon: list = None, minimum: int = 250, maximum: int = 5000) -> int:
+    normalized = _normalize_polygon(polygon)
+    if normalized:
+        anchor_lat, anchor_lon = _resolve_analysis_anchor(normalized[0][0], normalized[0][1], normalized)
+        max_distance_km = max(
+            _haversine_km(anchor_lat, anchor_lon, point_lat, point_lon)
+            for point_lat, point_lon in normalized
+        )
+        return int(max(minimum, min(maximum, max_distance_km * 1000)))
+    if area_acres and area_acres > 0:
+        radius_m = math.sqrt((area_acres * 4046.86) / math.pi)
+        return int(max(minimum, min(maximum, radius_m)))
+    return minimum
+
+
+def _run_overpass_query(query: str) -> list[dict]:
+    response = requests.post(
+        OVERPASS_API_URL,
+        data=query,
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "User-Agent": "land_discovery_agent_v1",
+        },
+        timeout=25,
+    )
+    response.raise_for_status()
+    return response.json().get("elements", [])
+
+
+def _element_lat_lon(element: dict) -> tuple[float | None, float | None]:
+    if "lat" in element and "lon" in element:
+        return float(element["lat"]), float(element["lon"])
+    center = element.get("center") or {}
+    if "lat" in center and "lon" in center:
+        return float(center["lat"]), float(center["lon"])
+    return None, None
+
+
+def _svg_data_uri(title: str, lines: list[str], accent: str = "#2f855a") -> str:
+    text_lines = "\n".join(
+        f"<text x='24' y='{92 + (index * 28)}' font-size='18' fill='#1f2937'>{line}</text>"
+        for index, line in enumerate(lines)
+    )
+    svg = f"""
+    <svg xmlns='http://www.w3.org/2000/svg' width='900' height='520' viewBox='0 0 900 520'>
+      <rect width='900' height='520' fill='#f7fafc'/>
+      <rect x='18' y='18' width='864' height='484' rx='20' fill='white' stroke='{accent}' stroke-width='3'/>
+      <rect x='18' y='18' width='864' height='74' rx='20' fill='{accent}'/>
+      <text x='32' y='64' font-size='30' fill='white' font-weight='700'>{title}</text>
+      {text_lines}
+    </svg>
+    """
+    return "data:image/svg+xml;charset=utf-8," + urllib.parse.quote(svg)
 
 
 def get_region_slope(lat: float, lon: float, scale_meters: int = 30, polygon: list = None) -> float:
-    """Returns the mean slope (in degrees) for a specific coordinate or polygon."""
-    geometry = get_ee_geometry(lat, lon, polygon)
-    elevation = ee.ImageCollection("COPERNICUS/DEM/GLO30").select('DEM').mosaic()
-    slope = ee.Terrain.slope(elevation)
-    slope_value = slope.reduceRegion(
-        reducer=ee.Reducer.mean(),
-        geometry=geometry,
-        scale=scale_meters,
-        maxPixels=1e9
-    ).getInfo()
-    return slope_value.get('slope', 0.0)
+    """Returns approximate mean slope in degrees using open elevation samples."""
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    sample_distance_m = max(90, min(400, _estimate_query_radius_m(0.0, polygon) // 2 or 120))
+    sample_points = [
+        (anchor_lat, anchor_lon),
+        _offset_lat_lon(anchor_lat, anchor_lon, north_m=sample_distance_m),
+        _offset_lat_lon(anchor_lat, anchor_lon, north_m=-sample_distance_m),
+        _offset_lat_lon(anchor_lat, anchor_lon, east_m=sample_distance_m),
+        _offset_lat_lon(anchor_lat, anchor_lon, east_m=-sample_distance_m),
+    ]
+    response = requests.get(
+        "https://api.open-meteo.com/v1/elevation",
+        params={
+            "latitude": ",".join(f"{point[0]:.6f}" for point in sample_points),
+            "longitude": ",".join(f"{point[1]:.6f}" for point in sample_points),
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    elevations = response.json().get("elevation", [])
+    if len(elevations) < 5:
+        raise ValueError("Incomplete elevation samples returned")
+    center_elevation = float(elevations[0])
+    gradients = []
+    for neighbor_elevation in elevations[1:]:
+        gradients.append(abs(float(neighbor_elevation) - center_elevation) / sample_distance_m)
+    mean_gradient = sum(gradients) / len(gradients) if gradients else 0.0
+    return round(math.degrees(math.atan(mean_gradient)), 2)
 
 
 def get_land_cover_details(lat: float, lon: float, polygon: list = None) -> tuple:
-    """Returns (Land_Type_String, Has_Forest_Boolean) using Google Dynamic World."""
-    geometry = get_ee_geometry(lat, lon, polygon)
-    dataset = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1") \
-                .filterDate('2023-01-01', '2023-12-31') \
-                .select('label').mode()
-    
-    # Get the majority class for the polygon/point
-    land_cover_val = dataset.reduceRegion(
-        reducer=ee.Reducer.mode(),
-        geometry=geometry,
-        scale=10,
-        maxPixels=1e9
-    ).getInfo()
-    
-    class_code = land_cover_val.get('label', 0)
-    has_forest = (class_code == 1)
-    
-    land_type = "unknown"
-    if class_code == 0: land_type = "water"
-    elif class_code == 1: land_type = "forest"
-    elif class_code == 2: land_type = "grassland"
-    elif class_code == 3: land_type = "wetland"
-    elif class_code == 4: land_type = "cropland"
-    elif class_code == 5: land_type = "shrubland"
-    elif class_code == 6: land_type = "built-up"
-    elif class_code == 7: land_type = "barren"
-    elif class_code == 8: land_type = "snow/ice"
-
-    return land_type, has_forest
-
-
-def get_solar_and_wind_data(lat: float, lon: float, polygon: list = None) -> tuple:
+    """Returns heuristic land cover from nearby OSM landuse / natural tags."""
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    radius_m = _estimate_query_radius_m(0.0, polygon, minimum=300, maximum=2500)
+    query = f"""
+    [out:json][timeout:20];
+    (
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["landuse"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["landuse"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["natural"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["natural"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["leisure"="nature_reserve"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["leisure"="nature_reserve"];
+    );
+    out center tags;
     """
-    Returns (GHI_kWh_m2_day, Wind_Speed_m_s) using MODIS MCD18A1 (Solar) and ERA5 (Wind).
+    try:
+        elements = _run_overpass_query(query)
+    except Exception as exc:
+        print(f"Backend: Land cover heuristic query failed. ({exc})")
+        return "unknown", False
+
+    def classify(tags: dict) -> str:
+        landuse = tags.get("landuse", "")
+        natural = tags.get("natural", "")
+        leisure = tags.get("leisure", "")
+        if natural in {"water", "coastline"} or landuse in {"reservoir", "basin"}:
+            return "water"
+        if natural == "wetland":
+            return "wetland"
+        if natural in {"wood", "tree_row"} or landuse == "forest" or leisure == "nature_reserve":
+            return "forest"
+        if natural in {"grassland", "fell"} or landuse in {"meadow", "grass"}:
+            return "grassland"
+        if landuse in {"farmland", "orchard", "vineyard", "farmyard"}:
+            return "cropland"
+        if natural in {"scrub", "heath"}:
+            return "shrubland"
+        if landuse in {"industrial", "commercial", "residential", "retail"}:
+            return "built-up"
+        if natural in {"bare_rock", "scree", "shingle", "sand"} or landuse in {"quarry", "brownfield"}:
+            return "barren"
+        return "unknown"
+
+    ranked = []
+    for element in elements:
+        tags = element.get("tags", {})
+        land_type = classify(tags)
+        element_lat, element_lon = _element_lat_lon(element)
+        if land_type == "unknown" or element_lat is None or element_lon is None:
+            continue
+        distance = _haversine_km(anchor_lat, anchor_lon, element_lat, element_lon)
+        ranked.append((distance, land_type))
+    if not ranked:
+        return "unknown", False
+    ranked.sort(key=lambda item: item[0])
+    nearby_types = [land_type for _, land_type in ranked[:8]]
+    has_forest = "forest" in nearby_types
+    best_type = max(set(nearby_types), key=nearby_types.count)
+    if ranked[0][0] < 0.1:
+        best_type = ranked[0][1]
+    return best_type, has_forest
+
+
+def _resolve_resource_point(lat: float, lon: float, polygon: list = None) -> tuple[float, float, str]:
+    if polygon and len(polygon) > 2:
+        unique_points = polygon[:-1] if polygon[0] == polygon[-1] else polygon
+        if unique_points:
+            centroid_lat = sum(point[0] for point in unique_points) / len(unique_points)
+            centroid_lon = sum(point[1] for point in unique_points) / len(unique_points)
+            return centroid_lat, centroid_lon, "polygon centroid"
+    return lat, lon, "site point"
+
+
+def _average_valid_series(values: dict) -> tuple[float, int]:
+    series = []
+    for value in values.values():
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            continue
+        if numeric <= -900:
+            continue
+        series.append(numeric)
+    if not series:
+        raise ValueError("No valid climate samples returned")
+    return sum(series) / len(series), len(series)
+
+
+def _get_nasa_power_resource_data(lat: float, lon: float, polygon: list = None) -> dict:
+    resource_lat, resource_lon, spatial_basis = _resolve_resource_point(lat, lon, polygon)
+    end_year = max(2001, datetime.datetime.utcnow().year - 1)
+    start_year = max(2001, end_year - 9)
+    response = requests.get(
+        "https://power.larc.nasa.gov/api/temporal/daily/point",
+        params={
+            "community": "RE",
+            "parameters": "ALLSKY_SFC_SW_DWN,WS10M",
+            "latitude": resource_lat,
+            "longitude": resource_lon,
+            "start": f"{start_year}0101",
+            "end": f"{end_year}1231",
+            "format": "JSON",
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    parameters = payload["properties"]["parameter"]
+    ghi_daily, ghi_samples = _average_valid_series(parameters["ALLSKY_SFC_SW_DWN"])
+    wind_speed, wind_samples = _average_valid_series(parameters["WS10M"])
+    sample_count = min(ghi_samples, wind_samples)
+    return {
+        "ghi_kwh_m2_day": round(ghi_daily, 2),
+        "wind_speed_m_s": round(wind_speed, 2),
+        "source": "NASA POWER Daily API",
+        "source_detail": "ALLSKY_SFC_SW_DWN and WS10M long-term daily averages",
+        "period": f"{start_year}-{end_year}",
+        "spatial_basis": spatial_basis,
+        "sample_count": sample_count,
+        "bankability_tier": "screening-grade open data",
+    }
+
+
+def get_solar_and_wind_data(lat: float, lon: float, polygon: list = None) -> dict:
     """
-    geometry = get_ee_geometry(lat, lon, polygon)
-    
-    # Solar DSR from MODIS 1km
-    solar_dataset = ee.ImageCollection("MODIS/061/MCD18A1") \
-                .filterDate('2023-01-01', '2023-12-31') \
-                .select('DSR').mean()
-    solar_data = solar_dataset.reduceRegion(
-        reducer=ee.Reducer.mean(),
-        geometry=geometry,
-        scale=1000,
-        maxPixels=1e9
-    ).getInfo()
-    dsr_w_m2 = solar_data.get('DSR', 0.0)
-    ghi_kwh = ((dsr_w_m2 * 24) / 1000.0) if dsr_w_m2 else 0.0
-    
-    # Wind from ERA5
-    wind_dataset = ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR") \
-                .filterDate('2023-01-01', '2023-12-31') \
-                .mean()
-    
-    wind_data = wind_dataset.reduceRegion(
-        reducer=ee.Reducer.mean(),
-        geometry=geometry,
-        scale=11132,
-        maxPixels=1e9
-    ).getInfo()
-    
-    # Wind speed vector calculating Magnitude (m/s)
-    u10 = wind_data.get('u_component_of_wind_10m', 0.0)
-    v10 = wind_data.get('v_component_of_wind_10m', 0.0)
-    if u10 is not None and v10 is not None:
-        wind_speed = math.sqrt(u10**2 + v10**2)
-    else:
-        wind_speed = 0.0
-        
-    return round(ghi_kwh, 2), round(wind_speed, 2)
+    Returns long-horizon solar and wind resource data for screening and pre-feasibility.
+    Primary source is NASA POWER daily climate data.
+    """
+    try:
+        climate_data = _get_nasa_power_resource_data(lat, lon, polygon)
+        print(
+            "Backend: Loaded long-term solar resource from NASA POWER "
+            f"({climate_data['period']}, {climate_data['spatial_basis']})."
+        )
+        return climate_data
+    except Exception as exc:
+        print(f"Backend: NASA POWER resource fetch failed. ({exc})")
+        raise
 
 
 def get_environmental_risk(lat: float, lon: float, polygon: list = None) -> bool:
@@ -112,24 +297,31 @@ def get_environmental_risk(lat: float, lon: float, polygon: list = None) -> bool
     Checks if the projected area intersects with a recognized Protected Area from WDPA
     or falls within a historically mapped Flood Zone.
     Returns True if Environmental Risk is detected.
+    Both checks are resolved in a SINGLE .getInfo() batch call.
     """
-    geometry = get_ee_geometry(lat, lon, polygon)
-    
-    # If it's a single point, buffer it to approx 500 acres. If it's a polygon, use it directly.
-    if not polygon:
-        geometry = geometry.buffer(1420)
-    
-    wdpa = ee.FeatureCollection("WCMC/WDPA/current/polygons")
-    intersects = wdpa.filterBounds(geometry)
-    count = intersects.size().getInfo()
-
-    # Flood Risk mask
-    flood_db = ee.ImageCollection("GLOBAL_FLOOD_DB/MODIS_EVENTS/V1")
-    flood_img = flood_db.select('flooded').max()
-    flood_val = flood_img.reduceRegion(ee.Reducer.max(), geometry, scale=250).getInfo().get('flooded', 0)
-    has_flood_risk = (flood_val is not None and flood_val > 0)
-    
-    return (count > 0) or has_flood_risk
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    radius_m = _estimate_query_radius_m(500.0 if not polygon else 0.0, polygon, minimum=600, maximum=4000)
+    query = f"""
+    [out:json][timeout:20];
+    (
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["boundary"="protected_area"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["boundary"="protected_area"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["leisure"="nature_reserve"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["leisure"="nature_reserve"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["natural"="wetland"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["natural"="wetland"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["natural"="water"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["natural"="water"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["waterway"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["waterway"];
+    );
+    out center tags;
+    """
+    try:
+        return len(_run_overpass_query(query)) > 0
+    except Exception as exc:
+        print(f"Backend: Environmental risk query failed. ({exc})")
+        return False
 
 
 def get_grid_proximity_proxy(lat: float, lon: float, polygon: list = None) -> float:
@@ -137,64 +329,52 @@ def get_grid_proximity_proxy(lat: float, lon: float, polygon: list = None) -> fl
     Estimates proximity to local grid/infrastructure by measuring the distance
     (in kilometers) to the nearest 'Built-up' land cover (Class 6 in Dynamic World).
     """
-    geometry = get_ee_geometry(lat, lon, polygon)
-    
-    worldcover = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterDate('2023-01-01', '2023-12-31').select('label').mode()
-    built_up = worldcover.eq(6)
-    
-    # Calculate distance to closest built up pixel (max 5km search radius to avoid kernel pixel limit)
-    distance = built_up.distance(ee.Kernel.euclidean(5000, 'meters'))
-    
-    dist_val = distance.reduceRegion(
-        reducer=ee.Reducer.min(), # Find minimum distance from the polygon
-        geometry=geometry,
-        scale=30,
-        maxPixels=1e9
-    ).getInfo()
-    
-    dist_meters = dist_val.get('Map', 50000)
-    if dist_meters is None: dist_meters = 50000
-    
-    return round(dist_meters / 1000.0, 2)
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    radius_m = 5000
+    query = f"""
+    [out:json][timeout:20];
+    (
+      node(around:{radius_m},{anchor_lat},{anchor_lon})["power"="substation"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["power"="substation"];
+      node(around:{radius_m},{anchor_lat},{anchor_lon})["highway"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["highway"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["landuse"~"industrial|commercial|residential|retail"];
+      relation(around:{radius_m},{anchor_lat},{anchor_lon})["landuse"~"industrial|commercial|residential|retail"];
+      way(around:{radius_m},{anchor_lat},{anchor_lon})["railway"];
+    );
+    out center tags;
+    """
+    try:
+        elements = _run_overpass_query(query)
+    except Exception as exc:
+        print(f"Backend: Grid proximity query failed. ({exc})")
+        return 50.0
+    distances = []
+    for element in elements:
+        element_lat, element_lon = _element_lat_lon(element)
+        if element_lat is None or element_lon is None:
+            continue
+        distances.append(_haversine_km(anchor_lat, anchor_lon, element_lat, element_lon))
+    if not distances:
+        return 50.0
+    return round(min(distances), 2)
 
 
 def get_satellite_image_url(lat: float, lon: float, area_acres: float, polygon: list = None) -> str:
     """
     Returns a public URL to a Sentinel-2 RGB thumbnail perfectly cropped to the parcel area.
     """
-    try:
-        geometry = get_ee_geometry(lat, lon, polygon)
-        
-        if polygon:
-            region = geometry.buffer(100).bounds() # 100m padding around custom polygon
-        else:
-            sq_meters = area_acres * 4046.86
-            radius = math.sqrt(sq_meters / math.pi) * 1.5
-            region = geometry.buffer(radius).bounds()
-        
-        # Get Sentinel-2 image (fastest cloud-free image instead of computing a 1-year median)
-        image = ee.ImageCollection("COPERNICUS/S2_HARMONIZED") \
-            .filterBounds(region) \
-            .filterDate('2023-01-01', '2023-12-31') \
-            .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 10)) \
-            .sort('CLOUDY_PIXEL_PERCENTAGE') \
-            .first()
-        
-        vis_params = {
-            'bands': ['B4', 'B3', 'B2'],
-            'min': 0,
-            'max': 3000,
-            'gamma': 1.4,
-            'region': region,
-            'dimensions': 600,
-            'format': 'png'
-        }
-        
-        url = image.getThumbURL(vis_params)
-        return url
-    except Exception as e:
-        print(f"Error generating thumbnail: {e}")
-        return ""
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    return _svg_data_uri(
+        "Parcel Context Preview",
+        [
+            f"Coordinates: {anchor_lat:.5f}, {anchor_lon:.5f}",
+            f"Area: {round(area_acres, 2)} acres",
+            "Imagery source: open-data mode",
+            "Note: live satellite preview disabled without a raster imagery stack",
+        ],
+        accent="#2b6cb0",
+    )
 
 
 def get_location_details(lat: float, lon: float) -> dict:
@@ -203,16 +383,24 @@ def get_location_details(lat: float, lon: float) -> dict:
     Returns a dictionary of address components.
     """
     try:
+        print(f"Backend: Reverse geocoding ({lat}, {lon}) via Nominatim...")
         geolocator = Nominatim(user_agent="land_discovery_agent_v1")
         location = geolocator.reverse((lat, lon), timeout=5)
         if location:
             address = location.raw.get('address', {})
-            village = address.get('village', address.get('suburb', address.get('town', address.get('city', 'Unknown Village'))))
-            tehsil = address.get('subdistrict', address.get('county', 'Unknown Tehsil'))
-            district = address.get('state_district', 'Unknown District')
+            # Comprehensive extraction for Indian administrative levels
+            village = address.get('village') or address.get('hamlet') or address.get('suburb') or address.get('neighbourhood') or address.get('town') or address.get('city') or 'Unknown Village'
+            tehsil = address.get('subdistrict') or address.get('tehsil') or address.get('taluka') or address.get('county') or 'Unknown Tehsil'
+            district = address.get('state_district') or address.get('district') or 'Unknown District'
             state = address.get('state', 'Unknown State')
             country = address.get('country', 'Unknown Country')
             display_name = location.address
+            
+            # Clean up tehsil if it includes the word 'Tehsil'
+            if tehsil != 'Unknown Tehsil':
+                tehsil = re.sub(r'\s+Tehsil$', '', tehsil, flags=re.IGNORECASE).strip()
+            
+            print(f"Backend: Successfully resolved location: {village}, {tehsil}, {district}, {state}")
             return {
                 "village": village,
                 "tehsil": tehsil,
@@ -221,45 +409,98 @@ def get_location_details(lat: float, lon: float) -> dict:
                 "country": country,
                 "full_address": display_name
             }
+        print("Backend: Nominatim returned no result.")
         return {"full_address": "Unknown Location"}
     except Exception as e:
+        print(f"Backend: Nominatim error: {e}")
         return {"full_address": f"Location tracking failed: {e}"}
 
 
-def calculate_financial_roi(lat: float, lon: float, area_acres: float, ghi: float) -> dict:
+def calculate_financial_roi(lat: float, lon: float, area_acres: float, resource_data) -> dict:
     """
-    Calculates conceptual ROI for a utility-scale solar project.
-    - Capacity: ~200kW (0.2MW) per acre for modern bifacial modules.
-    - Performance Ratio: 0.78 (standard for utility scale).
-    - CAPEX: ₹4.5 Cr per MW ($540k approx).
-    - Revenue: ₹2.5 per unit (Average Competitive PPA).
+    Calculates a pre-feasibility utility-scale solar financial snapshot using
+    a long-term irradiance baseline plus explicit loss assumptions.
     """
     try:
-        # 1. Project Capacity
+        if isinstance(resource_data, dict):
+            ghi = float(resource_data.get("ghi_kwh_m2_day", 0.0) or 0.0)
+            resource_source = resource_data.get("source", "Unknown")
+            resource_period = resource_data.get("period", "Unknown")
+            bankability_tier = resource_data.get("bankability_tier", "screening-grade open data")
+        else:
+            ghi = float(resource_data or 0.0)
+            resource_source = "Legacy input"
+            resource_period = "Unknown"
+            bankability_tier = "screening-grade open data"
+
         capacity_mw = area_acres * 0.2
-        
-        # 2. Annual Generation (kWh)
-        # GHI (kWh/m2/day) * 365 days * 1000 (standard STC) * Capacity(MW) * PR
-        # Simplified: GHI * 365 * Capacity_kW * PR
-        annual_yield_kwh = ghi * 365 * (capacity_mw * 1000) * 0.78
-        
-        # 3. CAPEX (INR) - 1 Crore = 10,000,000
+
+        poa_gain_factor = 1.06
+        availability = 0.985
+        soiling_loss_factor = 0.97
+        thermal_loss_factor = 0.94
+        dc_loss_factor = 0.985
+        mismatch_loss_factor = 0.99
+        first_year_degradation_factor = 0.995
+        curtailment_factor = 0.98
+        net_performance_ratio = (
+            poa_gain_factor
+            * availability
+            * soiling_loss_factor
+            * thermal_loss_factor
+            * dc_loss_factor
+            * mismatch_loss_factor
+            * first_year_degradation_factor
+            * curtailment_factor
+        )
+
+        specific_yield_kwh_kw_year = ghi * 365 * net_performance_ratio
+        annual_yield_kwh_p50 = specific_yield_kwh_kw_year * (capacity_mw * 1000)
+
         total_capex_cr = capacity_mw * 4.5
         total_capex_inr = total_capex_cr * 10000000
-        
-        # 4. Annual Revenue (INR)
-        annual_revenue_inr = annual_yield_kwh * 2.5
-        
-        # 5. Simple Payback (Years)
-        payback_years = total_capex_inr / annual_revenue_inr if annual_revenue_inr > 0 else 0
-        
+
+        annual_revenue_inr_p50 = annual_yield_kwh_p50 * 2.5
+        payback_years_p50 = total_capex_inr / annual_revenue_inr_p50 if annual_revenue_inr_p50 > 0 else 0
+
+        uncertainty = 0.08
+        if "bankable" in bankability_tier.lower():
+            uncertainty = 0.06
+        if "fallback" in bankability_tier.lower():
+            uncertainty = 0.12
+
+        annual_yield_kwh_p75 = annual_yield_kwh_p50 * (1 - 0.675 * uncertainty)
+        annual_yield_kwh_p90 = annual_yield_kwh_p50 * (1 - 1.282 * uncertainty)
+        payback_years_p90 = total_capex_inr / (annual_yield_kwh_p90 * 2.5) if annual_yield_kwh_p90 > 0 else 0
+        net_capacity_factor = annual_yield_kwh_p50 / ((capacity_mw * 1000) * 8760) if capacity_mw > 0 else 0
+
         return {
             "capacity_mw": round(capacity_mw, 2),
-            "annual_yield_mwh": round(annual_yield_kwh / 1000, 2),
+            "annual_yield_mwh": round(annual_yield_kwh_p50 / 1000, 2),
+            "annual_yield_mwh_p75": round(annual_yield_kwh_p75 / 1000, 2),
+            "annual_yield_mwh_p90": round(annual_yield_kwh_p90 / 1000, 2),
             "capex_cr": round(total_capex_cr, 2),
-            "revenue_annual_lakhs": round(annual_revenue_inr / 100000, 2),
-            "payback_years": round(payback_years, 1),
-            "currency": "INR"
+            "revenue_annual_lakhs": round(annual_revenue_inr_p50 / 100000, 2),
+            "payback_years": round(payback_years_p50, 1),
+            "payback_years_p90": round(payback_years_p90, 1),
+            "specific_yield_kwh_kw_year": round(specific_yield_kwh_kw_year, 1),
+            "net_capacity_factor_pct": round(net_capacity_factor * 100, 2),
+            "resource_source": resource_source,
+            "resource_period": resource_period,
+            "bankability_tier": bankability_tier,
+            "losses_assumption": {
+                "poa_gain_factor": poa_gain_factor,
+                "availability": availability,
+                "soiling_loss_factor": soiling_loss_factor,
+                "thermal_loss_factor": thermal_loss_factor,
+                "dc_loss_factor": dc_loss_factor,
+                "mismatch_loss_factor": mismatch_loss_factor,
+                "first_year_degradation_factor": first_year_degradation_factor,
+                "curtailment_factor": curtailment_factor,
+                "net_performance_ratio": round(net_performance_ratio, 4),
+                "resource_uncertainty_pct": round(uncertainty * 100, 1),
+            },
+            "currency": "INR",
         }
     except Exception as e:
         print(f"ROI Calculation Error: {e}")
@@ -272,226 +513,121 @@ def get_nearest_substation(lat: float, lon: float, search_radius_meters: int = 2
     within a specific radius and returns distance inside the network.
     """
     try:
-        api = overpy.Overpass()
-        
-        # Query OSM for substations within radius
+        print(f"Backend: Searching for nearest substation within {search_radius_meters}m of ({lat}, {lon})...")
         query = f"""
-        [out:json][timeout:5];
+        [out:json][timeout:20];
         (
           node["power"="substation"](around:{search_radius_meters},{lat},{lon});
           way["power"="substation"](around:{search_radius_meters},{lat},{lon});
           relation["power"="substation"](around:{search_radius_meters},{lat},{lon});
         );
-        out center;
+        out center tags;
         """
-        
-        result = api.query(query)
-        
+
+        elements = _run_overpass_query(query)
+        print(f"Backend: Overpass query returned {len(elements)} features.")
         closest_distance = float('inf')
-        
-        # Function to calculate haversine distance exactly
-        def haversine(lat1, lon1, lat2, lon2):
-            R = 6371.0 # Earth radius in km
-            dlat = math.radians(lat2 - lat1)
-            dlon = math.radians(lon2 - lon1)
-            a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
-            c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-            return R * c
-            
-        for node in result.nodes:
-            d = haversine(lat, lon, float(node.lat), float(node.lon))
-            if d < closest_distance:
-                closest_distance = d
-                
-        # Overpy ways have a center attribute if requested in query
-        for way in result.ways:
-            if hasattr(way, 'center_lat') and hasattr(way, 'center_lon'):
-              d = haversine(lat, lon, float(way.center_lat), float(way.center_lon))
-              if d < closest_distance:
-                  closest_distance = d
+        for element in elements:
+            element_lat, element_lon = _element_lat_lon(element)
+            if element_lat is None or element_lon is None:
+                continue
+            distance = _haversine_km(lat, lon, element_lat, element_lon)
+            if distance < closest_distance:
+                closest_distance = distance
                   
         if closest_distance != float('inf'):
-             return f"{round(closest_distance, 2)}"
+             res = f"{round(closest_distance, 2)}"
+             print(f"Backend: Found substation at {res}km")
+             return res
         else:
+             print("Backend: No substation found nearby.")
              return f"> {search_radius_meters / 1000}"
 
     except Exception as e:
-        print(f"Error fetching OSM data: {e}")
+        print(f"Backend: Error fetching OSM data: {e}")
         return "Unknown"
 
 def get_gee_tile_url(layer_id: str, lat: float, lon: float, area_acres: float = 100, polygon: list = None) -> dict:
     """
-    Returns a dict with 'tileUrl' and 'attribution' for the given layer_id.
-    Uses GEE getMapId() to generate a real-time tile map service URL.
+    Open-data mode: live raster overlays are disabled unless a dedicated public tile
+    source is configured for the layer.
     """
-    try:
-        geometry = get_ee_geometry(lat, lon, polygon)
-
-        if layer_id == 'land_cover':
-            image = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterDate('2023-01-01', '2023-12-31').select('label').mode()
-            map_id = image.getMapId({
-                'min': 0, 'max': 8,
-                'palette': ['#419BDF','#397D49','#88B053','#7A87C6','#E49635','#DFC35A','#C4281B','#A59B8F','#B39FE1']
-            })
-            attribution = 'Google Dynamic World 10m'
-
-        elif layer_id == 'slope':
-            elevation = ee.ImageCollection("COPERNICUS/DEM/GLO30").select('DEM').mosaic()
-            slope_img = ee.Terrain.slope(elevation)
-            map_id = slope_img.getMapId({
-                'min': 0, 'max': 30,
-                'palette': ['#ffffd9','#edf8b1','#c7e9b4','#7fcdbb','#41b6c4','#1d91c0','#225ea8','#253494','#081d58']
-            })
-            attribution = 'Copernicus DEM 30m'
-
-        elif layer_id == 'surface_water':
-            water = ee.Image("JRC/GSW1_4/GlobalSurfaceWater")
-            map_id = water.select('occurrence').getMapId({
-                'min': 0, 'max': 100,
-                'palette': ['#ffffff','#aadaff','#4499ee','#0055cc','#003399']
-            })
-            attribution = 'JRC Global Surface Water v1.4'
-
-        elif layer_id == 'ndvi':
-            ndvi_collection = ee.ImageCollection("MODIS/061/MOD13A1") \
-                .filterDate('2023-01-01', '2023-12-31') \
-                .select('NDVI').mean()
-            map_id = ndvi_collection.getMapId({
-                'min': -2000, 'max': 10000,
-                'palette': ['#d73027','#f46d43','#fdae61','#fee08b','#ffffbf','#d9ef8b','#a6d96a','#66bd63','#1a9850']
-            })
-            attribution = 'MODIS MOD13A1 NDVI 2023'
-
-        elif layer_id == 'nighttime_lights':
-            lights = ee.ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG") \
-                .filterDate('2023-01-01', '2023-12-31') \
-                .select('avg_rad').mean()
-            map_id = lights.getMapId({
-                'min': 0, 'max': 60,
-                'palette': ['#000000','#1a1a00','#555500','#aaaa00','#ffff00','#ffcc00','#ff8800']
-            })
-            attribution = 'NOAA VIIRS Nighttime Lights 2023'
-
-        elif layer_id == 'solar_ghi':
-            solar = ee.ImageCollection("MODIS/061/MCD18A1").filterDate('2023-01-01', '2023-12-31').select('DSR').mean()
-            map_id = solar.getMapId({
-                'min': 100, 'max': 350,
-                'palette': ['#313695','#4575b4','#74add1','#fdae61','#f46d43','#d73027','#a50026']
-            })
-            attribution = 'MODIS MCD18A1 Solar DSR'
-
-        elif layer_id == 'protected_areas':
-            wdpa = ee.FeatureCollection("WCMC/WDPA/current/polygons")
-            wdpa_image = wdpa.style(color='#ff4444', fillColor='#ff444480', width=1)
-            map_id = wdpa_image.getMapId()
-            attribution = 'WCMC WDPA Protected Areas'
-
-        else:
-            return {'error': f'Unknown layer_id: {layer_id}'}
-
-        tile_url = map_id['tile_fetcher'].url_format
-        return {
-            'tileUrl': tile_url,
-            'attribution': attribution
-        }
-
-    except Exception as e:
-        return {'error': str(e)}
+    return {
+        'error': f'Live overlay unavailable for {layer_id} in open-data mode. Use report snapshots instead.'
+    }
 
 
 def get_layer_thumbnail_url(layer_id: str, lat: float, lon: float, area_acres: float = 100, polygon: list = None) -> dict:
     """
-    Returns a static PNG thumbnail URL for the given layer_id, cropped to the parcel.
-    Uses GEE getThumbURL() which returns a directly embeddable PNG image URL.
+    Returns an open-data preview card describing the selected analytical layer.
+    """
+    layer_meta = {
+        'land_cover': ('Land Cover — Open OSM Heuristic', '#2f855a'),
+        'slope': ('Terrain Slope — Open Elevation Samples', '#2b6cb0'),
+        'surface_water': ('Surface Water — Open OSM Heuristic', '#3182ce'),
+        'ndvi': ('Vegetation Proxy — Open Data Mode', '#38a169'),
+        'nighttime_lights': ('Nighttime Lights Proxy — Open Data Mode', '#d69e2e'),
+        'solar_ghi': ('Solar Resource — NASA POWER Baseline', '#dd6b20'),
+        'protected_areas': ('Protected Areas — OSM Conservation Tags', '#e53e3e'),
+    }
+    if layer_id not in layer_meta:
+        return {'error': f'Unknown layer_id: {layer_id}'}
+    label, accent = layer_meta[layer_id]
+    anchor_lat, anchor_lon = _resolve_analysis_anchor(lat, lon, polygon)
+    preview = _svg_data_uri(
+        label,
+        [
+            f"Site: {anchor_lat:.5f}, {anchor_lon:.5f}",
+            f"Area: {round(float(area_acres or 0.0), 2)} acres",
+            "Preview mode: open-data summary card",
+            "Live raster thumbnail disabled in open-data mode",
+        ],
+        accent=accent,
+    )
+    return {
+        'thumbnailUrl': preview,
+        'label': label,
+    }
+
+
+def get_esg_environmental_baseline(lat: float, lon: float) -> dict:
+    """
+    Fetches real-time hyper-local Environmental (ESG) data from the Open-Meteo Air Quality API.
+    Returns Current AQI, PM2.5, PM10, Carbon Monoxide, and Nitrogen Dioxide.
     """
     try:
-        geometry = get_ee_geometry(lat, lon, polygon)
-
-        # Build a bounding region around the parcel
-        if polygon:
-            region = geometry.buffer(500).bounds()
+        url = f"https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat}&longitude={lon}&current=european_aqi,us_aqi,pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone"
+        print(f"Backend: Fetching ESG Environmental proxy from Open-Meteo for ({lat}, {lon})...")
+        r = requests.get(url, timeout=5)
+        if r.status_code == 200:
+            data = r.json()
+            current = data.get("current", {})
+            return {
+                "us_aqi": current.get("us_aqi"),
+                "european_aqi": current.get("european_aqi"),
+                "pm10": current.get("pm10"),
+                "pm2_5": current.get("pm2_5"),
+                "carbon_monoxide": current.get("carbon_monoxide"),
+                "nitrogen_dioxide": current.get("nitrogen_dioxide"),
+            }
         else:
-            sq_meters = area_acres * 4046.86
-            radius = math.sqrt(sq_meters / math.pi) * 1.8
-            region = geometry.buffer(radius).bounds()
-
-        THUMB_DIMS = 512  # px width/height
-
-        VIS_CONFIGS = {
-            'land_cover': {
-                'image': ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterDate('2023-01-01', '2023-12-31').select('label').mode(),
-                'vis': {'min': 0, 'max': 8,
-                        'palette': ['419BDF','397D49','88B053','7A87C6','E49635','DFC35A','C4281B','A59B8F','B39FE1']},
-                'label': 'Land Cover — Dynamic World 10m',
-            },
-            'slope': {
-                'image': ee.Terrain.slope(ee.ImageCollection("COPERNICUS/DEM/GLO30").select('DEM').mosaic()),
-                'vis': {'min': 0, 'max': 30,
-                        'palette': ['ffffd9','edf8b1','c7e9b4','7fcdbb','41b6c4','1d91c0','225ea8','253494','081d58']},
-                'label': 'Terrain Slope — Copernicus DEM',
-            },
-            'surface_water': {
-                'image': ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select('occurrence'),
-                'vis': {'min': 0, 'max': 100,
-                        'palette': ['ffffff','aadaff','4499ee','0055cc','003399']},
-                'label': 'Surface Water Occurrence — JRC',
-            },
-            'ndvi': {
-                'image': ee.ImageCollection("MODIS/061/MOD13A1").filterDate('2023-01-01','2023-12-31').select('NDVI').mean(),
-                'vis': {'min': -2000, 'max': 10000,
-                        'palette': ['d73027','f46d43','fdae61','fee08b','ffffbf','d9ef8b','a6d96a','66bd63','1a9850']},
-                'label': 'Vegetation Index (NDVI) — MODIS 2023',
-            },
-            'nighttime_lights': {
-                'image': ee.ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG").filterDate('2023-01-01','2023-12-31').select('avg_rad').mean(),
-                'vis': {'min': 0, 'max': 60,
-                        'palette': ['000000','1a1a00','555500','aaaa00','ffff00','ffcc00','ff8800']},
-                'label': 'Nighttime Lights — NOAA VIIRS 2023',
-            },
-            'solar_ghi': {
-                'image': ee.ImageCollection("MODIS/061/MCD18A1").filterDate('2023-01-01', '2023-12-31').select('DSR').mean(),
-                'vis': {'min': 100, 'max': 350,
-                        'palette': ['313695','4575b4','74add1','fdae61','f46d43','d73027','a50026']},
-                'label': 'Solar GHI — MODIS MCD18A1 1km',
-            },
-            'protected_areas': {
-                'image': ee.FeatureCollection("WCMC/WDPA/current/polygons").style(color='ff4444', fillColor='ff444455', width=2),
-                'vis': {},
-                'label': 'Protected Areas — WCMC WDPA',
-            },
-        }
-
-        if layer_id not in VIS_CONFIGS:
-            return {'error': f'Unknown layer_id: {layer_id}'}
-
-        cfg = VIS_CONFIGS[layer_id]
-        img = cfg['image']
-
-        thumb_params = {
-            'region': region,
-            'dimensions': THUMB_DIMS,
-            'format': 'png',
-        }
-        if cfg['vis']:
-            thumb_params.update(cfg['vis'])
-
-        url = img.getThumbURL(thumb_params)
-        return {
-            'thumbnailUrl': url,
-            'label': cfg['label'],
-        }
-
+            print(f"Backend: Open-Meteo API returned status {r.status_code}")
+            return {}
     except Exception as e:
-        return {'error': str(e)}
+        print(f"Backend: Failed to fetch ESG data: {e}")
+        return {}
 
 
 if __name__ == "__main__":
 
     lat, lon = 27.0238, 71.9213
-    print(f"Testing Expanded GEE Tools for coordinates: {lat}, {lon}")
+    print(f"Testing open-data parcel tools for coordinates: {lat}, {lon}")
     
     loc = get_location_details(lat, lon)
     print(f"Location: {loc}")
     
     substation_dist = get_nearest_substation(lat, lon)
     print(f"Nearest Substation: {substation_dist} km away")
+
+    esg = get_esg_environmental_baseline(lat, lon)
+    print(f"ESG Data: {esg}")

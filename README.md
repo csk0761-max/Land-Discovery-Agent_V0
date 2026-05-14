@@ -12,13 +12,13 @@ The Land Discovery Agent is a powerful tool for discovering and analyzing land p
 
 ### Environment Variables
 
-You need to provide API keys for the AI agent to function properly. 
+You need to provide an OpenAI API key for the AI agent to function properly. 
 
 1. Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-2. Open `.env` and fill in your actual API keys (e.g., `GEMINI_API_KEY`).
+2. Open `.env` and fill in your actual API keys (especially `OPENAI_API_KEY`).
 
 ### Running the Backend
 

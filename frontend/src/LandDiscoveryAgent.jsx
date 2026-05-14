@@ -1,47 +1,31 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { 
-  MapContainer, TileLayer, Circle, useMap, Marker, FeatureGroup, Polyline, Popup, Polygon, WMSTileLayer, useMapEvents 
-} from 'react-leaflet';
-import { EditControl } from 'react-leaflet-draw';
 import { kml } from '@tmcw/togeojson';
 import { DOMParser } from '@xmldom/xmldom';
 import JSZip from 'jszip';
+import { MapContainer, TileLayer, FeatureGroup, Polyline, CircleMarker, Popup, useMap, useMapEvents } from 'react-leaflet';
+import { EditControl } from 'react-leaflet-draw';
+import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import 'leaflet-draw/dist/leaflet.draw.css';
-import L from 'leaflet';
-import { MapPin, Maximize, Compass, Search, AlertCircle, FileText, Minimize2, Maximize2, Download, BrainCircuit, Zap, Loader, Shield, Database } from 'lucide-react';
+import { MapPin, Maximize, Compass, Search, AlertCircle, FileText, Minimize2, Maximize2, Download, Zap, Loader, Shield, Layers, Map as MapIcon, FileWarning, MessageSquarePlus, Radar } from 'lucide-react';
 import html2pdf from 'html2pdf.js';
-import Logo from './Logo';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import LayerControlPanel from './LayerControlPanel';
 import AutoSearchAgent from './AutoSearchAgent';
+import LandDiscoveryReportPanel from './land-discovery/LandDiscoveryReportPanel';
+import OwnershipDetailsModal from './land-discovery/OwnershipDetailsModal';
+import { adminHeaders, apiUrl, authHeaders } from './api';
 import './LandDiscoveryAgent.css';
+import Logo from './Logo';
 
-// Component to dynamically update map center when coordinates change
-function MapUpdater({ center }) {
-  const map = useMap();
-  useEffect(() => {
-    map.flyTo(center, map.getZoom(), { animate: true, duration: 1.5 });
-  }, [center, map]);
-  return null;
-}
-
-// Component to handle map clicks for Revenue Map Identification
-function MapClickHandler({ active, onMapClick }) {
-  useMapEvents({
-    click: (e) => {
-      if (active) {
-        onMapClick(e.latlng.lat, e.latlng.lng);
-      }
-    },
-  });
-  return null;
-}
+// Mapbox configuration moved inside component to ensure environment variables are ready
 
 function LandDiscoveryAgent() {
+
+
   const navigate = useNavigate();
   const [lat, setLat] = useState('27.0238');
   const [lon, setLon] = useState('71.9213');
@@ -60,15 +44,135 @@ function LandDiscoveryAgent() {
   const [plotInfo, setPlotInfo] = useState(null);
   const [area, setArea] = useState('600.0');
   const [polygonCoords, setPolygonCoords] = useState(null);
+  const [kmlGeoJSON, setKmlGeoJSON] = useState(null);
+  const [uploadedFileName, setUploadedFileName] = useState('');
+  const [uploadedSurveyNumbers, setUploadedSurveyNumbers] = useState([]);
+  const [manualSurveyNumbersString, setManualSurveyNumbersString] = useState('');
+  const [ownershipDetails, setOwnershipDetails] = useState(null);
+  const [isOwnershipModalOpen, setIsOwnershipModalOpen] = useState(false);
+
+  const [ownershipError, setOwnershipError] = useState('');
+  const [isFetchingOwnership, setIsFetchingOwnership] = useState(false);
+
   const [customPrompt, setCustomPrompt] = useState('');
   const [activeTab, setActiveTab] = useState('parcel');
+
   
   // Data Moat State
   const [intelTargetGss, setIntelTargetGss] = useState('');
   const [intelText, setIntelText] = useState('');
   const [intelStatus, setIntelStatus] = useState(null);
   const [isSubmittingIntel, setIsSubmittingIntel] = useState(false);
+  
+  // Layout Management State
+  const [leftWidth, setLeftWidth] = useState(360);
+  const [rightWidth, setRightWidth] = useState(420);
+  const [isLeftMinimized, setIsLeftMinimized] = useState(false);
+  const [isRightMinimized, setIsRightMinimized] = useState(false);
+  const [isResizingLeft, setIsResizingLeft] = useState(false);
+  const [isResizingRight, setIsResizingRight] = useState(false);
+  const [is3D, setIs3D] = useState(true);
 
+  // Mapbox Refs - Removed for Leaflet
+
+  const handleMouseMove = useCallback((e) => {
+    if (isResizingLeft) {
+      const newWidth = e.clientX;
+      if (newWidth > 100 && newWidth < 700) {
+        setLeftWidth(newWidth);
+        if (newWidth < 120 && !isLeftMinimized) setIsLeftMinimized(true);
+        if (newWidth >= 120 && isLeftMinimized) setIsLeftMinimized(false);
+      }
+    } else if (isResizingRight) {
+      const newWidth = window.innerWidth - e.clientX;
+      if (newWidth > 100 && newWidth < 800) {
+        setRightWidth(newWidth);
+        if (newWidth < 120 && !isRightMinimized) setIsRightMinimized(true);
+        if (newWidth >= 120 && isRightMinimized) setIsRightMinimized(false);
+      }
+    }
+  }, [isResizingLeft, isResizingRight, isLeftMinimized, isRightMinimized]);
+
+  const handleMouseUp = useCallback(() => {
+    setIsResizingLeft(false);
+    setIsResizingRight(false);
+    document.body.style.cursor = 'default';
+  }, []);
+
+  useEffect(() => {
+    if (isResizingLeft || isResizingRight) {
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    } else {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    }
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isResizingLeft, isResizingRight, handleMouseMove, handleMouseUp]);
+
+  // Mobile responsiveness: expand sidebars automatically on small screens
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth <= 820) {
+        setIsLeftMinimized(false);
+        setIsRightMinimized(false);
+      }
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const normalizeSurveyNumbers = (values) => {
+    const seen = new Set();
+    return values
+      .map((value) => String(value || '').trim())
+      .filter((value) => {
+        if (!value) return false;
+        const key = value.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  };
+
+  const normalizeLookupName = (value) =>
+    String(value || '')
+      .toLowerCase()
+      .replace(/district/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+
+
+  const extractSurveyNumbersFromText = (text) => {
+    const source = String(text || '');
+    const matches = source.match(/\b\d{1,6}(?:[/-]\d{1,6})?[A-Za-z]?\b/g) || [];
+    return normalizeSurveyNumbers(matches).slice(0, 100);
+  };
+
+  const extractSurveyNumbersFromFeatures = (features = []) => {
+    const collected = [];
+    features.forEach((feature) => {
+      const properties = feature?.properties || {};
+      Object.entries(properties).forEach(([key, value]) => {
+        if (value === null || value === undefined) return;
+        const serialized = typeof value === 'string' || typeof value === 'number'
+          ? String(value)
+          : JSON.stringify(value);
+        const keyHint = /survey|khasra|plot|gut|gat|sy|survey_no|survey number/i.test(key);
+        const extracted = extractSurveyNumbersFromText(serialized);
+        if (keyHint || key === 'name' || key === 'description') {
+          collected.push(...extracted);
+        }
+      });
+    });
+    return normalizeSurveyNumbers(collected);
+  };
 
   const processKmlText = (text) => {
     try {
@@ -77,13 +181,22 @@ function LandDiscoveryAgent() {
       const converted = kml(xmlDoc);
 
       if (converted.features && converted.features.length > 0) {
-        // Extract the first polygon feature from the KML GeoJSON
-        const firstFeature = converted.features[0];
-        if (firstFeature.geometry.type === 'Polygon') {
-          const rawCoords = firstFeature.geometry.coordinates[0];
-          // togeojson returns [lng, lat], we need [lat, lng] for Leaflet
+        const polygonFeature = converted.features.find((feature) => {
+          const geometryType = feature?.geometry?.type;
+          return geometryType === 'Polygon' || geometryType === 'MultiPolygon';
+        });
+        const surveyNumbers = extractSurveyNumbersFromFeatures(converted.features);
+
+        if (polygonFeature) {
+          const rawCoords = polygonFeature.geometry.type === 'Polygon'
+            ? polygonFeature.geometry.coordinates[0]
+            : polygonFeature.geometry.coordinates[0][0];
           const formattedCoords = rawCoords.map(c => [c[1], c[0]]);
-          setPolygonCoords(formattedCoords);
+          return {
+            polygonCoords: formattedCoords,
+            surveyNumbers,
+            fullGeoJSON: converted,
+          };
         } else {
           alert("Uploaded file does not contain a standard valid Polygon shape.");
         }
@@ -94,6 +207,49 @@ function LandDiscoveryAgent() {
       alert("Failed to parse file.");
       console.error(err);
     }
+
+    return null;
+  };
+
+
+
+  const requestOwnershipDetails = async (coords, surveyNumbers = [], stateOverride = null) => {
+    if (!coords || coords.length < 3) return;
+
+    setIsFetchingOwnership(true);
+    setOwnershipError('');
+    setOwnershipDetails(null);
+
+    try {
+      const anchorPoint = coords[0];
+      const response = await fetch(apiUrl('/revenue/polygon-ownership'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders(),
+        },
+        body: JSON.stringify({
+          lat: anchorPoint[0],
+          lon: anchorPoint[1],
+          polygon: coords,
+          area_acres: Number.parseFloat(area) || null,
+          state: stateOverride || propertyInfo?.state || 'Rajasthan',
+          survey_numbers: surveyNumbers,
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error('Ownership lookup failed for the uploaded boundary.');
+      }
+
+      const data = await response.json();
+      setOwnershipDetails(data);
+    } catch (err) {
+      console.error(err);
+      setOwnershipError(err.message || 'Ownership lookup failed.');
+    } finally {
+      setIsFetchingOwnership(false);
+    }
   };
 
   const handleFileUpload = async (e) => {
@@ -101,6 +257,23 @@ function LandDiscoveryAgent() {
     if (!file) return;
 
     const fileName = file.name.toLowerCase();
+    setUploadedFileName(file.name);
+    setUploadedSurveyNumbers([]);
+    setKmlGeoJSON(null);
+    setOwnershipDetails(null);
+    setOwnershipError('');
+    setCgAdminOptions(null);
+    setCgAdminSelection({
+      district_code: '',
+      tehsil_code: '',
+      ri_code: '',
+      village_code: '',
+    });
+    setCgSearchTerms({
+      tehsil: '',
+      ri: '',
+      village: '',
+    });
 
     if (fileName.endsWith('.kmz')) {
       try {
@@ -112,7 +285,18 @@ function LandDiscoveryAgent() {
 
         if (kmlFile) {
           const kmlText = await kmlFile.async('text');
-          processKmlText(kmlText);
+          const parsed = processKmlText(kmlText);
+          if (parsed) {
+            setKmlGeoJSON(parsed.fullGeoJSON);
+            setPolygonCoords(parsed.polygonCoords);
+            setUploadedSurveyNumbers(parsed.surveyNumbers);
+            const [firstLat, firstLon] = parsed.polygonCoords[0];
+            setLat(String(firstLat));
+            setLon(String(firstLon));
+            setCoordInput(`${firstLat}, ${firstLon}`);
+            const locationData = await updateLocationCard(firstLat, firstLon);
+            requestOwnershipDetails(parsed.polygonCoords, parsed.surveyNumbers, locationData?.state || null);
+          }
         } else {
           alert("No .kml file found inside the .kmz archive.");
         }
@@ -124,41 +308,59 @@ function LandDiscoveryAgent() {
       // Handle standard .kml
       const reader = new FileReader();
       reader.onload = (event) => {
-        processKmlText(event.target.result);
+        (async () => {
+          const parsed = processKmlText(event.target.result);
+          if (parsed) {
+            setKmlGeoJSON(parsed.fullGeoJSON);
+            setPolygonCoords(parsed.polygonCoords);
+            setUploadedSurveyNumbers(parsed.surveyNumbers);
+            const [firstLat, firstLon] = parsed.polygonCoords[0];
+            setLat(String(firstLat));
+            setLon(String(firstLon));
+            setCoordInput(`${firstLat}, ${firstLon}`);
+            const locationData = await updateLocationCard(firstLat, firstLon);
+            requestOwnershipDetails(parsed.polygonCoords, parsed.surveyNumbers, locationData?.state || null);
+          }
+        })();
       };
       reader.readAsText(file);
     }
   };
 
-  const _onEdited = e => {
-    e.layers.eachLayer(layer => {
-      const latlngs = layer.getLatLngs()[0];
-      setPolygonCoords(latlngs.map(ll => [ll.lat, ll.lng]));
-    });
-  };
-
-  const _onCreated = e => {
-    const layer = e.layer;
-    const latlngs = layer.getLatLngs()[0];
-    setPolygonCoords(latlngs.map(ll => [ll.lat, ll.lng]));
-  };
-
-  const _onDeleted = e => {
-    setPolygonCoords(null);
-  };
 
   const reportRef = useRef(null);
 
   const handleDownloadPDF = () => {
-    if (!reportRef.current) return;
+    const el = reportRef.current;
+    if (!el) {
+      alert('Report not ready yet. Please wait for the analysis to complete.');
+      return;
+    }
+    
+    const originalClass = el.className;
+    const originalBg = el.style.backgroundColor;
+    const originalColor = el.style.color;
+    const originalPadding = el.style.padding;
+    
+    el.className = originalClass + ' ld-report-expanded';
+    el.style.backgroundColor = '#ffffff';
+    el.style.color = '#0f172a';
+    el.style.padding = '40px';
+
     const opt = {
       margin: [0.5, 0.5, 0.5, 0.5],
       filename: `Land_Discovery_Report_${lat}_${lon}.pdf`,
       image: { type: 'jpeg', quality: 0.98 },
-      html2canvas: { scale: 2 },
+      html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', allowTaint: true },
       jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
     };
-    html2pdf().set(opt).from(reportRef.current).save();
+    
+    html2pdf().set(opt).from(el).save().then(() => {
+      el.className = originalClass;
+      el.style.backgroundColor = originalBg;
+      el.style.color = originalColor;
+      el.style.padding = originalPadding;
+    });
   };
 
   const [mapExpanded, setMapExpanded] = useState(true);
@@ -177,9 +379,9 @@ function LandDiscoveryAgent() {
     setIsSubmittingFeedback(true);
     setFeedbackSuccess(false);
     try {
-      const resp = await fetch('http://localhost:8000/feedback', {
+      const resp = await fetch(apiUrl('/feedback'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...adminHeaders() },
         body: JSON.stringify({
           context: `Coordinates: ${lat}, ${lon}. Area: ${area} acres. Custom Prompt: ${customPrompt}`,
           correction: feedbackText
@@ -204,9 +406,9 @@ function LandDiscoveryAgent() {
     setIsSubmittingIntel(true);
     setIntelStatus(null);
     try {
-      const resp = await fetch('http://localhost:8000/upload-intelligence', {
+      const resp = await fetch(apiUrl('/upload-intelligence'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...adminHeaders() },
         body: JSON.stringify({
           substation_name: intelTargetGss,
           intelligence_text: intelText
@@ -239,12 +441,6 @@ function LandDiscoveryAgent() {
     setLayerThumbnails(thumbnails || {});
   }, []);
 
-  // Calculate radius from acres (1 acre = 4046.86 sq meters)
-  // Area = pi * r^2  => r = sqrt(Area / pi)
-  const calcRadius = (acres) => {
-    const sqMeters = parseFloat(acres || 0) * 4046.86;
-    return Math.sqrt(sqMeters / Math.PI);
-  };
 
   const handleCoordChange = (e) => {
     const val = e.target.value;
@@ -262,6 +458,8 @@ function LandDiscoveryAgent() {
         setManualGssDistance(null);
         setPropertyInfo(null);
         updateLocationCard(newLat, newLon);
+        // Auto-trigger GSS scan whenever valid coordinates are entered
+        fetchNearbyGss(newLat, newLon);
       }
     }
   };
@@ -293,20 +491,33 @@ function LandDiscoveryAgent() {
     }
   };
 
-  const fetchNearbyGss = async () => {
-    if(!lat || !lon) return;
+  const fetchNearbyGss = async (latOverride, lonOverride) => {
+    // Guard: when called from onClick, the first arg is a click Event — ignore it
+    const useLat = (typeof latOverride === 'string' || typeof latOverride === 'number') ? latOverride : lat;
+    const useLon = (typeof lonOverride === 'string' || typeof lonOverride === 'number') ? lonOverride : lon;
+    if(!useLat || !useLon) return;
     setIsFetchingGss(true);
+    setNearbyGss([]);
+    setSelectedGss('');
     try {
-      const res = await fetch(`http://localhost:8000/find-substations?lat=${lat}&lon=${lon}&radius_m=20000`);
+      const res = await fetch(apiUrl(`/find-substations?lat=${useLat}&lon=${useLon}&radius_m=20000`), {
+        headers: authHeaders(),
+      });
       if(res.ok) {
         const data = await res.json();
         setNearbyGss(data);
-        if(data.length > 0) setSelectedGss(data[0].name);
+        if(data && data.length > 0) {
+          setSelectedGss(data[0].name);
+        } else {
+          setSelectedGss('none_found');
+          console.warn('GSS Scan: No substations found within 50km.');
+        }
       } else {
-        alert("Failed to fetch substations.");
+        const errText = await res.text();
+        console.error('GSS Scan failed:', res.status, errText);
       }
     } catch(err) {
-      console.error(err);
+      console.error('GSS Scan network error:', err);
     } finally {
       setIsFetchingGss(false);
     }
@@ -314,7 +525,7 @@ function LandDiscoveryAgent() {
 
   const fetchWmsConfig = async (stateName) => {
     try {
-      const res = await fetch(`http://localhost:8000/revenue/wms-config?state=${stateName}`);
+      const res = await fetch(apiUrl(`/revenue/wms-config?state=${stateName}`));
       if (res.ok) {
         const data = await res.json();
         setWmsConfig(data);
@@ -329,7 +540,7 @@ function LandDiscoveryAgent() {
     setPlotInfo({ loading: true });
     try {
       const stateName = propertyInfo?.state || 'Rajasthan';
-      const res = await fetch(`http://localhost:8000/revenue/plot-info?lat=${clickedLat}&lon=${clickedLon}&state=${stateName}`);
+      const res = await fetch(apiUrl(`/revenue/plot-info?lat=${clickedLat}&lon=${clickedLon}&state=${stateName}`));
       if (res.ok) {
         const data = await res.json();
         setPlotInfo(data);
@@ -340,22 +551,26 @@ function LandDiscoveryAgent() {
     }
   };
 
+  const revenueWarning = plotInfo?.warning || wmsConfig?.warning || null;
+
   // Helper to fetch just location details for the sidebar card
   const updateLocationCard = async (l, lo) => {
     try {
-        const res = await fetch(`http://localhost:8000/location-details?lat=${l}&lon=${lo}`);
+        const res = await fetch(apiUrl(`/location-details?lat=${l}&lon=${lo}`));
         if(res.ok) {
             const data = await res.json();
             setPropertyInfo(data);
+            return data;
         }
     } catch(e) {}
+    return null;
   };
 
   const fetchPropertyInfo = async () => {
     if(!lat || !lon) return;
     setIsFetchingLoc(true);
     try {
-      const res = await fetch(`http://localhost:8000/find-substations?lat=${lat}&lon=${lon}&radius_m=1`); // Quick hack to get location? No, let's use a dedicated endpoint or wait.
+      const res = await fetch(apiUrl(`/find-substations?lat=${lat}&lon=${lon}&radius_m=1`)); // Quick hack to get location? No, let's use a dedicated endpoint or wait.
       // Actually, let's just use the existing GSS fetch to trigger location inside its logic or add a small one.
       // Best: Just trigger whenever lat/lon stops changing.
       const resLoc = await fetch(`http://localhost:1234/NOT_REAL`); // We'll just update logic below.
@@ -388,26 +603,42 @@ function LandDiscoveryAgent() {
   };
   const selectedGssPos = getSelectedGssPos();
 
-  // Auto-fetch GSS when coordinates change in auto mode
-  useEffect(() => {
-    if (substationMode === 'auto' && lat && lon && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lon))) {
-      const timeoutId = setTimeout(() => {
-        fetchNearbyGss();
-      }, 500); 
-      return () => clearTimeout(timeoutId);
-    }
-  }, [lat, lon, substationMode]);
+  // Removed Mapbox useEffect hooks. Leaflet uses declarative components.
+  
+  // Custom component to handle Leaflet map events
+  const MapEvents = () => {
+    const map = useMap();
+    
+    useEffect(() => {
+      const targetLon = parseFloat(lon);
+      const targetLat = parseFloat(lat);
+      if (!isNaN(targetLon) && !isNaN(targetLat)) {
+        map.flyTo([targetLat, targetLon], 15);
+      }
+    }, [lat, lon, map]);
+
+    useMapEvents({
+      click(e) {
+        if (revenueMapActive) {
+          handleMapClick(e.latlng.lat, e.latlng.lng);
+        }
+      },
+    });
+    return null;
+  };
+
+
 
   // Handle case where Analyze is clicked before auto-fetch completes
   const ensureGssFetched = async () => {
     if (substationMode === 'auto' && nearbyGss.length === 0 && !isFetchingGss) {
       console.log("Analyze clicked but no GSS info - forcing fetch...");
-      await fetchNearbyGss();
+      await fetchNearbyGss(lat, lon);
     }
   };
 
   const handleAnalyze = async (e) => {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     setLoading(true);
     setError('');
 
@@ -453,16 +684,24 @@ function LandDiscoveryAgent() {
         payload.layer_thumbnails = layerThumbnails;
       }
 
-      const response = await fetch('http://localhost:8000/analyze', {
+      const response = await fetch(apiUrl('/analyze'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...authHeaders(),
         },
         body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
-        throw new Error('Analysis failed. Please check your API connection.');
+        let detail = 'Analysis failed. Please check your API connection.';
+        try {
+          const errorData = await response.json();
+          if (errorData?.detail) detail = errorData.detail;
+        } catch (_) {
+          // Keep the generic fallback when the server does not return JSON.
+        }
+        throw new Error(detail);
       }
 
       const data = await response.json();
@@ -476,493 +715,368 @@ function LandDiscoveryAgent() {
   };
 
 
-  const position = [parseFloat(lat) || 0, parseFloat(lon) || 0];
-  const radiusMeters = calcRadius(area);
+  const selectedGssDistance = (substationMode === 'auto' && selectedGss && selectedGss !== 'none_found') ? nearbyGss.find(g => g.name === selectedGss)?.distance_km : manualGssDistance;
+  const selectedGssLabel = isFetchingGss ? 'Scanning...' : (substationMode === 'auto' ? (nearbyGss.length === 0 ? 'No substation found within 50km' : (selectedGss || 'Awaiting scan')) : (manualGss ? 'Manual GSS coordinates' : 'Not provided'));
+  const portalInfo = getPortalInfo(propertyInfo?.state || 'Rajasthan');
+
+
+  const formatSummaryNumber = (value) => {
+    if (value === null || value === undefined || value === '') return 'Unavailable';
+    const parsed = Number(value);
+    return Number.isNaN(parsed) ? String(value) : parsed.toFixed(2);
+  };
 
   return (
-    <div className="app-container">
-      <header className="header">
-        <button
-          onClick={() => navigate('/')}
-          className="back-button"
-        >
-          <ArrowLeft size={16} /> Back to Hub
-        </button>
-        <div className="header-brand">
-          <Logo width="180px" />
-          <div className="header-titles">
-            <h2>Land Discovery Platform</h2>
-            <p>Real-time GIS intelligence and AI feasibility assessment for renewable energy.</p>
+    <>
+    {activeTab === 'parcel' ? (
+      <div className="gss-engine-container">
+        <div className={`gss-sidebar ${isLeftMinimized ? 'minimized' : ''}`} style={{ width: isLeftMinimized ? '50px' : leftWidth + 'px', minWidth: isLeftMinimized ? '50px' : ' unset' }}>
+          <div className="sidebar-inner" style={{ opacity: isLeftMinimized ? 0 : 1, pointerEvents: isLeftMinimized ? 'none' : 'auto', minWidth: isLeftMinimized ? '0' : '340px' }}>
+          <div className="gss-header">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+              <button onClick={() => navigate('/')} className="back-btn"><ArrowLeft size={16} /> Hub</button>
+              <button onClick={() => setIsLeftMinimized(!isLeftMinimized)} className="minimize-toggle-btn" title={isLeftMinimized ? "Expand" : "Minimize"}>
+                {isLeftMinimized ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
+              </button>
+            </div>
+            {!isLeftMinimized && (
+              <div style={{ margin: '0.25rem 0' }}>
+                <Logo width="140px" />
+              </div>
+            )}
+            {!isLeftMinimized && (
+              <div className="gss-title">
+                <h2>Land Discovery</h2>
+                <p>GIS Intelligence</p>
+              </div>
+            )}
           </div>
-        </div>
-      </header>
+          
+          <div className="agent-tabs">
+            <button className={`agent-tab-btn ${activeTab === 'parcel' ? 'active' : ''}`} onClick={() => setActiveTab('parcel')}><MapPin size={16} /> Parcel</button>
+            <button className={`agent-tab-btn ${activeTab === 'auto_search' ? 'active' : ''}`} onClick={() => setActiveTab('auto_search')}><Search size={16} /> Auto</button>
+          </div>
 
-      <div className="agent-tabs" style={{ display: 'flex', gap: '0.75rem', marginBottom: '0.25rem', justifyContent: 'center' }}>
-        <button
-          className={`agent-tab-btn ${activeTab === 'parcel' ? 'active' : ''}`}
-          onClick={() => setActiveTab('parcel')}
-        >
-          <MapPin size={16} /> Parcel Analysis
-        </button>
-        <button
-          className={`agent-tab-btn ${activeTab === 'auto_search' ? 'active' : ''}`}
-          onClick={() => setActiveTab('auto_search')}
-        >
-          <Search size={16} /> Auto Search Land with AI
-        </button>
-      </div>
+          <div className="sidebar-scrollable">
+            <div className="glass-card insight-strip-card">
+              <div className="section-heading">
+                <div>
+                  <span className="section-step">Step 1</span>
+                  <h3><Compass size={18} /> Define site</h3>
+                </div>
+                <span className="section-note">Input parcel geometry and anchor coordinates</span>
+              </div>
 
-      {activeTab === 'parcel' ? (
-        <div className="main-content">
-          {/* Left Input & Map Panel */}
-          <div className="left-panel">
-            <div className="glass-card">
-              <h3 style={{ color: 'var(--primary-hover)', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Compass size={20} color="var(--primary)" /> Parcel Details
-              </h3>
 
-              <form onSubmit={handleAnalyze} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
 
-                <div className="input-toggle-container" style={{ display: 'flex', gap: '1rem', marginBottom: '0.5rem' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.9rem' }}>
-                    <input
-                      type="radio"
-                      name="inputType"
-                      value="manual"
-                      checked={inputType === 'manual'}
-                      onChange={(e) => setInputType(e.target.value)}
-                    />
-                    Manual Coordinates
+              <form onSubmit={handleAnalyze} className="analysis-form">
+                <div className="input-toggle-pill">
+                  <label className={`toggle-choice ${inputType === 'manual' ? 'active' : ''}`}>
+                    <input type="radio" name="inputType" value="manual" checked={inputType === 'manual'} onChange={(e) => setInputType(e.target.value)} />
+                    Manual coordinates
                   </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.9rem' }}>
-                    <input
-                      type="radio"
-                      name="inputType"
-                      value="kml"
-                      checked={inputType === 'kml'}
-                      onChange={(e) => setInputType(e.target.value)}
-                    />
+                  <label className={`toggle-choice ${inputType === 'kml' ? 'active' : ''}`}>
+                    <input type="radio" name="inputType" value="kml" checked={inputType === 'kml'} onChange={(e) => setInputType(e.target.value)} />
                     Upload KML/KMZ
                   </label>
                 </div>
 
                 {inputType === 'manual' ? (
                   <div className="input-group">
-                    <label className="label-wrap">
-                      <MapPin size={16} /> Coordinates (Lat, Lon)
-                    </label>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="e.g. 27.0238, 71.9213"
-                      value={coordInput}
-                      onChange={handleCoordChange}
-                      required
-                    />
+                    <label className="label-wrap"><MapPin size={16} /> Coordinates (Lat, Lon)</label>
+                    <input type="text" className="input-field" placeholder="e.g. 27.0238, 71.9213" value={coordInput} onChange={handleCoordChange} required />
                   </div>
                 ) : (
-                  <div className="input-group" style={{
-                    border: '1px dashed #cbd5e1',
-                    padding: '1rem',
-                    borderRadius: '8px',
-                    background: '#f8fafc',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.5rem',
-                    alignItems: 'center'
-                  }}>
-                    <label style={{ fontSize: '0.9rem', color: '#475569', fontWeight: 500 }}>
-                      Upload Boundary (.KML / .KMZ)
-                    </label>
-                    <input
-                      type="file"
-                      accept=".kml,.kmz"
-                      onChange={handleFileUpload}
-                      style={{ fontSize: '0.8rem' }}
-                    />
+                  <div className="upload-dropzone">
+                    <label>Upload boundary (.KML / .KMZ)</label>
+                    <input type="file" accept=".kml,.kmz" onChange={handleFileUpload} />
+                    <span>{polygonCoords?.length ? `${polygonCoords.length} boundary points loaded` : 'The first polygon in the file becomes the active parcel boundary.'}</span>
+                    {uploadedFileName && (
+                      <div className="upload-meta-row">
+                        <span>{uploadedFileName}</span>
+                        <span>{uploadedSurveyNumbers.length ? `${uploadedSurveyNumbers.length} survey numbers detected` : 'No explicit survey numbers found in file metadata'}</span>
+                      </div>
+                    )}
+                    {polygonCoords?.length > 2 && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={isFetchingOwnership}
+                      >
+                        {isFetchingOwnership ? <><Loader size={12} className="spin-inline" /> Generating ownership...</> : 'Generate ownership details'}
+                      </button>
+                    )}
                   </div>
                 )}
 
-                {/* Land Identification & State Records Card */}
-                <div style={{ 
-                    background: 'linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%)',
-                    padding: '1rem',
-                    borderRadius: '12px',
-                    border: '1px solid #bae6fd',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.75rem',
-                    boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05)'
-                }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#0369a1', fontWeight: 600, fontSize: '0.9rem' }}>
-                        <BrainCircuit size={18} /> Land Identification (Conceptual)
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
-                        <div style={{ fontSize: '0.8rem' }}>
-                            <div style={{ color: '#64748b', fontWeight: 500 }}>Village/Area</div>
-                            <div style={{ color: '#1e293b' }}>{propertyInfo ? propertyInfo.village : (isFetchingLoc ? "..." : "Pending")}</div>
-                        </div>
-                        <div style={{ fontSize: '0.8rem' }}>
-                            <div style={{ color: '#64748b', fontWeight: 500 }}>Tehsil/Taluka</div>
-                            <div style={{ color: '#1e293b' }}>{propertyInfo ? propertyInfo.tehsil : (isFetchingLoc ? "..." : "Pending")}</div>
-                        </div>
-                    </div>
-                    <button 
-                        type="button"
-                        className="btn-primary" 
-                        style={{ 
-                            background: '#0ea5e9', 
-                            fontSize: '0.8rem', 
-                            padding: '0.5rem',
-                            display: 'flex',
-                            justifyContent: 'center',
-                            alignItems: 'center',
-                            gap: '0.5rem'
-                        }}
-                        onClick={() => window.open(getPortalInfo(propertyInfo?.state).url, '_blank')}
-                    >
-                        <FileText size={14} /> Search {getPortalInfo(propertyInfo?.state).name}
-                    </button>
-                </div>
 
-                <div className="input-group" style={{ background: '#f8fafc', padding: '0.85rem', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-                  <label className="label-wrap" style={{ marginBottom: '0.5rem', display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}><Zap size={15} /> Grid Substation (GSS)</span>
-                    <div style={{ display: 'flex', gap: '0.75rem', fontSize: '0.8rem', fontWeight: 400 }}>
-                      <label style={{ cursor:'pointer' }}><input type="radio" value="auto" checked={substationMode==='auto'} onChange={()=>setSubstationMode('auto')} /> Auto</label>
-                      <label style={{ cursor:'pointer' }}><input type="radio" value="manual" checked={substationMode==='manual'} onChange={()=>setSubstationMode('manual')} /> Manual</label>
+
+                <div className="glass-card nested-card">
+                  <div className="section-heading compact">
+                    <div>
+                      <span className="section-step">Step 2</span>
+                      <h3><Layers size={18} /> Configure analysis</h3>
                     </div>
-                  </label>
-                  
-                  {substationMode === 'auto' ? (
-                    <div style={{ display: 'flex', gap: '0.5rem' }}>
-                      <select 
-                        className="input-field" 
-                        value={selectedGss} 
+                    <span className="section-note">Grid context, overlays, and analyst prompt</span>
+                  </div>
+
+                  <div className="input-group">
+                    <label className="label-wrap"><span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}><Zap size={15} /> Grid Substation (GSS)</span></label>
+                    <div className="inline-field-row">
+                      <select
+                        className="input-field"
+                        value={selectedGss}
                         onChange={(e) => setSelectedGss(e.target.value)}
-                        style={{ flex: 1, padding: '0.4rem', fontSize: '0.85rem' }}
                         disabled={nearbyGss.length === 0}
+                        style={{ fontSize: '0.82rem' }}
                       >
-                        {nearbyGss.length === 0 ? <option value="">No GSS fetched yet</option> : nearbyGss.map((g, i) => (
-                          <option key={i} value={g.name}>
-                            {g.name} [{g.voltage||'??'}kV] — {g.distance_km}km (Est: {g.capacity_mw}MW)
-                          </option>
-                        ))}
+                        {isFetchingGss ? (
+                          <option value="">Scanning nearby substations...</option>
+                        ) : nearbyGss.length === 0 ? (
+                          <option value="">No GSS fetched yet</option>
+                        ) : (
+                          nearbyGss.map((g, i) => (
+                            <option key={i} value={g.name}>
+                              {g.name} — {g.distance_km} km | {g.capacity_mw || '—'} MW
+                            </option>
+                          ))
+                        )}
                       </select>
-                      <button type="button" onClick={fetchNearbyGss} className="btn-secondary" style={{ width: 'auto', padding: '0 0.75rem', whiteSpace: 'nowrap', fontSize: '0.8rem' }} disabled={isFetchingGss}>
-                        {isFetchingGss ? <Loader size={12} className="spin-inline" /> : <Search size={12} />} Re-Scan
+                      <button type="button" onClick={fetchNearbyGss} className="btn-secondary" disabled={isFetchingGss}>
+                        {isFetchingGss ? <Loader size={12} className="spin-inline" /> : <Search size={12} />} Scan
                       </button>
                     </div>
-                  ) : (
-                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                      <input 
-                        type="text" 
-                        className="input-field" 
-                        placeholder="Paste GSS Lat, Lon..." 
-                        value={manualGss} 
-                        onChange={handleManualGssChange}
-                        style={{ flex: 1, padding: '0.4rem', fontSize: '0.85rem' }}
-                      />
-                      {manualGssDistance && <span style={{ fontSize: '0.8rem', color: '#006cb5', fontWeight: 600, whiteSpace: 'nowrap' }}>{manualGssDistance} km</span>}
+                    {nearbyGss.length > 0 && (
+                      <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.25rem' }}>
+                        {nearbyGss.length} substation{nearbyGss.length > 1 ? 's' : ''} found within 20 km
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="input-group">
+                    <label className="label-wrap"><Maximize size={16} /> Area (Acres)</label>
+                    <input type="number" step="any" required className="input-field" value={area} onChange={(e) => setArea(e.target.value)} />
+                  </div>
+
+                  <details className="advanced-options-details" style={{ marginTop: '0.5rem', borderTop: '1px solid rgba(0,0,0,0.05)', paddingTop: '0.75rem' }}>
+                    <summary style={{ cursor: 'pointer', color: '#64748b', fontSize: '0.9rem', marginBottom: '0.5rem', outline: 'none', display: 'flex', alignItems: 'center', gap: '0.5rem', userSelect: 'none' }}>
+                      <Layers size={14} /> Advanced Configuration
+                    </summary>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '0.5rem' }}>
+
+
+                      <LayerControlPanel lat={lat} lon={lon} area={area} onLayersChange={handleLayersChange} />
                     </div>
-                  )}
+                  </details>
                 </div>
 
-                <div className="input-group">
-                  <label className="label-wrap">
-                    <Maximize size={16} /> Area (Acres)
-                  </label>
-                  <input
-                    type="number"
-                    step="any"
-                    required
-                    className="input-field"
-                    value={area}
-                    onChange={(e) => setArea(e.target.value)}
-                  />
-                </div>
-
-                <div className="input-group">
-                  <label className="label-wrap">
-                    <FileText size={16} /> Optional: Advanced AI Directives
-                  </label>
-                  <textarea
-                    className="input-field"
-                    placeholder="e.g. Focus specifically on geotechnical risks, or ignore minor water bodies..."
-                    rows="2"
-                    value={customPrompt}
-                    onChange={(e) => setCustomPrompt(e.target.value)}
-                    style={{ resize: 'vertical' }}
-                  />
-                </div>
-
-
-
-                <button type="submit" className="btn-primary" disabled={loading}>
-                  {loading ? (
-                    <>
-                      <div className="loader"></div> Processing GIS Data...
-                    </>
-                  ) : (
-                    <>
-                      <Search size={20} /> Run AI Analysis
-                    </>
-                  )}
-                </button>
               </form>
             </div>
-            
-            {/* PROPRIETARY DATA MOAT VAULT */}
-            <div className="glass-card" style={{ padding: '1rem', borderTop: '4px solid #ef4444' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.75rem', fontWeight: 600, color: '#ef4444' }}>
-                <Shield size={18} /> Proprietary Intelligence Vault
-              </div>
-              <p style={{ fontSize: '0.8rem', color: '#64748b', marginBottom: '1rem', lineHeight: 1.4 }}>
-                Upload confidential grid feasibility data (e.g. Substation capacity constraints). The AI Memory will retrieve it whenever scanning near this GSS.
-              </p>
-              
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                <input 
-                  type="text" 
-                  className="input-field" 
-                  placeholder="Target GSS Name (e.g. Bhadla GSS)" 
-                  value={intelTargetGss}
-                  onChange={(e) => setIntelTargetGss(e.target.value)}
-                  style={{ padding: '0.5rem', fontSize: '0.85rem' }}
-                />
-                <textarea 
-                  className="input-field"
-                  placeholder="Enter specific capacity congestion or interconnection rules here..."
-                  rows="3"
-                  value={intelText}
-                  onChange={(e) => setIntelText(e.target.value)}
-                  style={{ padding: '0.5rem', fontSize: '0.85rem', resize: 'vertical' }}
-                />
-                <button 
-                  onClick={submitIntelligence}
-                  disabled={isSubmittingIntel || !intelTargetGss || !intelText}
-                  className="btn-primary"
-                  style={{ padding: '0.6rem', background: '#ef4444', fontSize: '0.85rem', marginTop: 0 }}
-                >
-                  {isSubmittingIntel ? <Loader size={14} className="spin-inline"/> : <Database size={14} />} Embed into Data Moat
-                </button>
-                {intelStatus === 'success' && <div style={{ color: '#10b981', fontSize: '0.8rem', textAlign: 'center' }}>Securely Embedded ✓</div>}
-                {intelStatus === 'error' && <div style={{ color: '#ef4444', fontSize: '0.8rem', textAlign: 'center' }}>Failed to Embed</div>}
-              </div>
-            </div>
 
-            {/* GEE Layer Control Panel */}
-            <LayerControlPanel
-              lat={lat || '27.0238'}
-              lon={lon || '71.9213'}
-              area={area || '100'}
-              onLayersChange={handleLayersChange}
-            />
+
+
+
+
+            
+
+
+          </div>
+          {isLeftMinimized && (
+            <div className="minimized-sidebar-label" onClick={() => setIsLeftMinimized(false)}>
+              <Radar size={18} /> <span>Site Parameters</span>
+            </div>
+          )}
+        </div>
+
+        <div className="resize-handle left" onMouseDown={() => { setIsResizingLeft(true); document.body.style.cursor = 'col-resize'; }} />
           </div>
 
-          {/* Center Map Panel */}
-          <div className="center-panel glass-card">
-            <div className="map-header">
-              <h4 style={{ color: 'var(--primary-hover)', margin: 0 }}>Location Preview</h4>
-              <button
-                type="button"
-                className="map-toggle-btn"
-                onClick={() => setMapExpanded(!mapExpanded)}
+        <div className="gss-map-container">
+          <div className="map-status-bar">
+            <div className="map-status-pill"><MapPin size={14} /> {lat}, {lon}</div>
+            <div className="map-status-pill"><Maximize size={14} /> {area} acres</div>
+            <div className={`map-status-pill ${revenueMapActive ? 'active' : ''}`}><Layers size={14} /> {revenueMapActive ? 'Revenue overlay on' : 'Base imagery only'}</div>
+            <div className={`map-status-pill ${selectedGssDistance ? 'active' : ''}`}><Zap size={14} /> {selectedGssDistance ? `${formatSummaryNumber(selectedGssDistance)} km to GSS` : 'GSS pending'}</div>
+          </div>
+          <MapContainer 
+            center={[parseFloat(lat) || 27.0238, parseFloat(lon) || 71.9213]} 
+            zoom={13} 
+            style={{ height: '100%', width: '100%', zIndex: 0 }}
+            zoomControl={false}
+          >
+            <TileLayer
+              url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+              attribution='Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community'
+            />
+            <MapEvents />
+
+            {/* Active Parcel Marker */}
+            {!isNaN(parseFloat(lat)) && !isNaN(parseFloat(lon)) && (
+              <CircleMarker 
+                center={[parseFloat(lat), parseFloat(lon)]} 
+                radius={8} 
+                pathOptions={{ color: '#ffffff', fillColor: 'var(--primary)', fillOpacity: 1, weight: 3 }}
               >
-                {mapExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                {mapExpanded ? 'Minimize' : 'Expand'}
+                <Popup>
+                  <div className="parcel-popup-content">
+                    <strong style={{ fontSize: '1.1rem', display: 'block', marginBottom: '0.4rem', color: 'var(--primary)' }}>
+                      {propertyInfo?.village || 'Locating site...'}
+                    </strong>
+                    <div style={{ fontSize: '0.85rem', color: '#64748b', display: 'grid', gap: '0.2rem' }}>
+                      <div><strong>District:</strong> {propertyInfo?.district || 'Fetching...'}</div>
+                      <div><strong>Tehsil:</strong> {propertyInfo?.tehsil || 'Fetching...'}</div>
+                      <div><strong>State:</strong> {propertyInfo?.state || 'Fetching...'}</div>
+                      <div><strong>Area:</strong> {area} Acres</div>
+                      <div style={{ marginTop: '0.4rem', paddingTop: '0.4rem', borderTop: '1px solid #e2e8f0', display: 'grid', gap: '0.2rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span>Nearest GSS:</span>
+                          <span style={{ color: '#0f172a', fontWeight: 600 }}>{propertyInfo?.nearest_gss_km ? `${propertyInfo.nearest_gss_km} km` : 'Scanning...'}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span>Avg Slope:</span>
+                          <span style={{ color: '#0f172a', fontWeight: 600 }}>{propertyInfo?.avg_slope !== undefined ? `${propertyInfo.avg_slope}°` : 'Measuring...'}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.2rem' }}>
+                          <span>Data Source:</span>
+                          <span style={{ color: 'var(--primary)', fontWeight: 600, fontSize: '0.75rem' }}>{portalInfo?.name || 'NIC Bhu-Naksha'}</span>
+                        </div>
+                      </div>
+                      <div style={{ marginTop: '0.4rem', fontSize: '0.75rem', opacity: 0.8, color: '#94a3b8' }}>{lat}, {lon}</div>
+                    </div>
+                  </div>
+                </Popup>
+              </CircleMarker>
+            )}
+            
+            <FeatureGroup>
+              <EditControl
+                position='topright'
+                onCreated={(e) => {
+                  const layer = e.layer;
+                  if (layer instanceof L.Polygon) {
+                    const coords = layer.getLatLngs()[0].map(latlng => [latlng.lat, latlng.lng]);
+                    setPolygonCoords(coords);
+                  }
+                }}
+                onEdited={(e) => {
+                  e.layers.eachLayer((layer) => {
+                    if (layer instanceof L.Polygon) {
+                      const coords = layer.getLatLngs()[0].map(latlng => [latlng.lat, latlng.lng]);
+                      setPolygonCoords(coords);
+                    }
+                  });
+                }}
+                onDeleted={() => setPolygonCoords(null)}
+                draw={{
+                  polyline: false,
+                  circle: false,
+                  rectangle: false,
+                  circlemarker: false,
+                  marker: false,
+                }}
+              />
+            </FeatureGroup>
+
+            {/* Analytical map overlays */}
+            {activeTileLayers.map(layer => (
+              <TileLayer key={layer.id} url={layer.tileUrl} opacity={0.75} />
+            ))}
+
+            {/* GSS Markers */}
+            {nearbyGss.map((g, i) => (
+              <CircleMarker 
+                key={i} 
+                center={[g.lat, g.lon]} 
+                radius={6} 
+                pathOptions={{ color: '#ffffff', fillColor: '#ef4444', fillOpacity: 1, weight: 2 }}
+              >
+                <Popup>{g.name} ({g.distance_km} km)</Popup>
+              </CircleMarker>
+            ))}
+
+            {/* Path to selected GSS */}
+            {selectedGssPos && (
+              <Polyline 
+                positions={[[parseFloat(lat), parseFloat(lon)], [selectedGssPos[0], selectedGssPos[1]]]} 
+                pathOptions={{ color: '#38bdf8', weight: 4, dashArray: '5, 5' }} 
+              />
+            )}
+          </MapContainer>
+        </div>
+
+        <div className="resize-handle right" onMouseDown={() => { setIsResizingRight(true); document.body.style.cursor = 'col-resize'; }} />
+
+        <div className={`gss-analysis-panel ${isRightMinimized ? 'minimized' : ''}`} style={{ width: isRightMinimized ? '50px' : rightWidth + 'px', minWidth: isRightMinimized ? '50px' : 'unset' }}>
+          <div className="analysis-panel-header">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <MessageSquarePlus size={18} /> {!isRightMinimized && "Analysis Engine"}
+              </div>
+              <button onClick={() => setIsRightMinimized(!isRightMinimized)} className="minimize-toggle-btn" title={isRightMinimized ? "Expand" : "Minimize"}>
+                {isRightMinimized ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
               </button>
             </div>
-
-            <div className={`map-container ${mapExpanded ? 'expanded' : 'minimised'}`} style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column' }}>
-              {!isNaN(position[0]) && !isNaN(position[1]) && (
-                <MapContainer center={position} zoom={13} style={{ height: '100%', width: '100%', zIndex: 1, minHeight: '300px' }}>
-                  <TileLayer
-                    attribution='&copy; <a href="https://maps.google.com">Google Maps Satellite</a>'
-                    url="https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"
-                    maxZoom={20}
-                  />
-
-                  {revenueMapActive && wmsConfig && (
-                    <WMSTileLayer
-                      url={wmsConfig.wms_url}
-                      layers={wmsConfig.layer}
-                      format="image/png"
-                      transparent={true}
-                      version="1.1.1"
-                      opacity={0.8}
-                    />
-                  )}
-
-                  {/* Active GEE overlay layers */}
-                  {activeTileLayers.map(layer => (
-                    <TileLayer
-                      key={layer.id}
-                      url={layer.tileUrl}
-                      attribution={layer.attribution}
-                      opacity={0.75}
-                    />
-                  ))}
-                  
-                  {/* Grid Substation Markers */}
-                  {nearbyGss.map((g, i) => (
-                    <Marker 
-                      key={`gss-${i}`} 
-                      position={[g.lat, g.lon]}
-                      icon={L.divIcon({
-                        className: 'gss-marker',
-                        html: `<div style="background: rgba(239, 68, 68, 0.4); width: 10px; height: 10px; border-radius: 50%; border: 1px solid white;"></div>`,
-                        iconSize: [10, 10]
-                      })}
-                    >
-                      <Popup>
-                        <strong>GSS: {g.name}</strong><br/>
-                        Distance: {g.distance_km} km
-                      </Popup>
-                    </Marker>
-                  ))}
-
-                  {/* Selected GSS Pin & Aerial Line */}
-                  {selectedGssPos && (
-                    <>
-                      <Marker 
-                        position={selectedGssPos}
-                        zIndexOffset={1000}
-                        icon={L.divIcon({
-                          className: 'selected-gss-marker',
-                          html: `<div style="background: #2563eb; width: 18px; height: 18px; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 15px rgba(37, 99, 235, 0.6); display: flex; align-items: center; justify-content: center;"><div style="color: white; font-size: 10px;">⚡</div></div>`,
-                          iconSize: [18, 18]
-                        })}
-                      >
-                        <Popup>
-                          <strong>Target Grid Interconnection</strong><br/>
-                          {substationMode === 'auto' ? selectedGss : 'Manual Node'}
-                        </Popup>
-                      </Marker>
-                      <Polyline 
-                        positions={[position, selectedGssPos]} 
-                        pathOptions={{ 
-                          color: '#2563eb', 
-                          weight: 3, 
-                          dashArray: '8, 12', 
-                          opacity: 0.7,
-                          lineCap: 'round'
-                        }} 
-                      />
-                    </>
-                  )}
-
-                  <MapUpdater center={position} />
-                  <MapClickHandler active={revenueMapActive} onMapClick={handleMapClick} />
-                  
-                  <FeatureGroup>
-                    <EditControl
-                      position="topright"
-                      onEdited={_onEdited}
-                      onCreated={_onCreated}
-                      onDeleted={_onDeleted}
-                      draw={{
-                        rectangle: false,
-                        circle: false,
-                        circlemarker: false,
-                        marker: false,
-                        polyline: false,
-                      }}
-                    />
-                    {!polygonCoords && (
-                      <Circle
-                        center={position}
-                        radius={radiusMeters}
-                        pathOptions={{ color: '#006cb5', fillColor: '#006cb5', fillOpacity: 0.2 }}
-                      />
-                    )}
-                  </FeatureGroup>
-                </MapContainer>
-              )}
-            </div>
-            <p style={{ fontSize: '0.8rem', color: '#64748b', marginTop: '0.75rem', textAlign: 'center' }}>
-              {polygonCoords ? 'Using custom drawn polygon boundaries for analysis' : `Blue circle represents the approximate ${area} acre boundary`}
-            </p>
           </div>
-
-          {/* Right Results Panel */}
-          <div className={`results-panel glass-card ${reportExpanded ? 'ld-report-expanded' : ''}`}>
-            {error && (
-              <div className="error-message">
-                <AlertCircle size={20} /> {error}
+          <div className="analysis-panel-scroll" style={{ opacity: isRightMinimized ? 0 : 1, pointerEvents: isRightMinimized ? 'none' : 'auto', minWidth: isRightMinimized ? '0' : '400px' }}>
+            {isRightMinimized && (
+              <div className="minimized-sidebar-label right" onClick={() => setIsRightMinimized(false)}>
+                <Radar size={18} /> <span>Report Engine</span>
               </div>
             )}
 
-            {!report && !loading && !error && (
-              <div className="results-placeholder">
-                <FileText size={64} color="#94a3b8" strokeWidth={1} />
-                <h2 style={{ color: 'var(--primary-hover)' }}>Awaiting Analysis</h2>
-                <p>Input coordinates and area to generate an expert Land Feasibility Report using Google Earth Engine and Gemini AI.</p>
-              </div>
-            )}
-
-            {loading && !report && (
-              <div className="results-placeholder">
-                <div className="loader dark" style={{ width: 40, height: 40, borderWidth: 4 }}></div>
-                <h3 style={{ color: 'var(--primary-hover)' }}>Extracting Live Earth Engine Data...</h3>
-                <p>Measuring Topology, Climate metrics, and environment risk.</p>
-              </div>
-            )}
-
-            {report && (
-              <div style={{ animation: 'fadeIn 0.5s ease-out', display: 'flex', flexDirection: 'column' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-                  <h2 style={{ color: 'var(--primary-hover)', margin: 0 }}>Analysis Report</h2>
-                  <div style={{ display: 'flex', gap: '0.5rem', marginTop: 0 }}>
-                    <button onClick={() => setReportExpanded(!reportExpanded)} className="btn-secondary" style={{ width: 'auto', padding: '0.5rem 1rem' }}>
-                      {reportExpanded ? <><Minimize2 size={16} /> Collapse</> : <><Maximize2 size={16} /> Expand</>}
-                    </button>
-                    <button onClick={handleDownloadPDF} className="btn-primary" style={{ width: 'auto', padding: '0.5rem 1rem' }}>
-                      <Download size={16} /> Download PDF
-                    </button>
-                  </div>
-                </div>
-                <div className="markdown-body" ref={reportRef} style={{ background: '#ffffff', padding: '2rem', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
-                </div>
-
-                {/* RAG / Human-In-The-Loop Feedback Panel */}
-                <div className="hitl-feedback-panel glass-card" style={{ marginTop: '2rem', padding: '1rem', border: '1px solid rgba(59, 130, 246, 0.4)', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.7)' }}>
-                  <h4 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: 0, marginBottom: '0.5rem', color: 'var(--primary-hover)', fontSize: '0.95rem' }}>
-                    <BrainCircuit size={16} /> Human-In-The-Loop AI Memory
-                  </h4>
-                  <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.75rem', lineHeight: 1.4 }}>
-                    Did the AI miss a nuanced rule? Provide expert feedback below to teach the AI what to look for when evaluating similar future domains. This insight will be permanently stored and retrieved via RAG.
-                  </p>
-                  <textarea 
-                    className="form-input" 
-                    rows={3} 
-                    value={feedbackText} 
-                    onChange={(e) => setFeedbackText(e.target.value)} 
-                    placeholder="E.g. In this specific district, a slope up to 12 degrees is perfectly acceptable for racking systems..." 
-                    style={{ resize: 'vertical', minHeight: '60px' }}
-                  />
-                  <div style={{ display: 'flex', alignItems: 'center', marginTop: '0.75rem', gap: '1rem' }}>
-                    <button 
-                      className="btn-primary" 
-                      onClick={submitFeedback}
-                      disabled={!feedbackText.trim() || isSubmittingFeedback}
-                      style={{ width: 'auto', padding: '0.5rem 1.25rem', marginTop: 0 }}
-                    >
-                      {isSubmittingFeedback ? 'Memorizing...' : 'Teach AI'}
-                    </button>
-                    {feedbackSuccess && <span style={{ color: '#22c55e', fontSize: '0.85rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.25rem' }}>✓ Rule Memorized & Distributed</span>}
-                  </div>
-                </div>
-
-              </div>
-            )}
+            <LandDiscoveryReportPanel
+              area={area}
+              loading={loading}
+              report={report}
+              error={error}
+              revenueWarning={revenueWarning}
+              selectedGssDistance={selectedGssDistance}
+              reportRef={reportRef}
+              onRunAnalysis={handleAnalyze}
+              onExpandReport={() => setReportExpanded(true)}
+              onDownloadPdf={handleDownloadPDF}
+              intelTargetGss={intelTargetGss}
+              setIntelTargetGss={setIntelTargetGss}
+              intelText={intelText}
+              setIntelText={setIntelText}
+              onSubmitIntel={submitIntelligence}
+              isSubmittingIntel={isSubmittingIntel}
+              intelStatus={intelStatus}
+              feedbackText={feedbackText}
+              setFeedbackText={setFeedbackText}
+              onSubmitFeedback={submitFeedback}
+              isSubmittingFeedback={isSubmittingFeedback}
+              feedbackSuccess={feedbackSuccess}
+            />
           </div>
         </div>
-      ) : (
-        <AutoSearchAgent />
-      )}
-    </div>
+
+        {reportExpanded && report && (
+          <div className="ld-report-expanded">
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '1rem', marginBottom: '1.5rem', position: 'sticky', top: 0, zIndex: 10, background: 'rgba(15, 23, 42, 0.98)', padding: '0.5rem 0' }}>
+              <button onClick={handleDownloadPDF} className="btn-primary" style={{ width: 'auto', padding: '0.6rem 1rem' }}>
+                <Download size={16} /> Download PDF
+              </button>
+              <button onClick={() => setReportExpanded(false)} className="btn-secondary" style={{ padding: '0.6rem 1rem' }}>
+                <Minimize2 size={16} /> Close Full Report
+              </button>
+            </div>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
+          </div>
+        )}
+      </div>
+    ) : (
+      <AutoSearchAgent setActiveTab={setActiveTab} />
+    )}
+
+    {/* Ownership Details Modal */}
+    <OwnershipDetailsModal
+      open={isOwnershipModalOpen}
+      ownershipDetails={ownershipDetails}
+      onClose={() => setIsOwnershipModalOpen(false)}
+    />
+
+    </>
   );
 }
 

@@ -1,0 +1,27 @@
+[project]
+name = "target_gss_solar_connection_feasibility_analyzer"
+version = "0.1.0"
+description = "target_gss_solar_connection_feasibility_analyzer using crewAI"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "crewai[file-processing,google-genai,litellm,tools]==1.14.3",
+]
+
+[project.scripts]
+target_gss_solar_connection_feasibility_analyzer = "target_gss_solar_connection_feasibility_analyzer.main:run"
+run_crew = "target_gss_solar_connection_feasibility_analyzer.main:run"
+train = "target_gss_solar_connection_feasibility_analyzer.main:train"
+replay = "target_gss_solar_connection_feasibility_analyzer.main:replay"
+test = "target_gss_solar_connection_feasibility_analyzer.main:test"
+run_with_trigger = "target_gss_solar_connection_feasibility_analyzer.main:run_with_trigger"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.crewai]
+type = "crew"
+
+[tool.uv]
+override-dependencies = ["litellm<=1.82.6"]

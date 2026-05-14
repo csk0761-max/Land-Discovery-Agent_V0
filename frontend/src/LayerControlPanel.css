@@ -75,7 +75,7 @@
     flex-direction: column;
     border-radius: 8px;
     border: 1px solid transparent;
-    background: rgba(255, 255, 255, 0.5);
+    background: var(--card-bg);
     transition: all 0.2s;
     overflow: hidden;
 }
@@ -154,7 +154,7 @@
     width: 28px;
     height: 28px;
     background: transparent;
-    border: 1px solid #cbd5e1;
+    border: 1px solid var(--text-muted);
     border-radius: 6px;
     cursor: pointer;
     display: flex;
@@ -187,7 +187,7 @@
     width: 28px;
     height: 28px;
     background: transparent;
-    border: 1px solid #cbd5e1;
+    border: 1px solid var(--text-muted);
     border-radius: 6px;
     cursor: pointer;
     display: flex;
@@ -199,7 +199,7 @@
 }
 
 .layer-toggle-btn:hover:not(:disabled) {
-    background: #f1f5f9;
+    background: var(--text-main);
     color: var(--text-main);
     border-color: var(--primary);
 }

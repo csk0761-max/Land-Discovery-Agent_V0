@@ -1,0 +1,111 @@
+---
+extract_target_gss_technical_data:
+  description: "Search and extract comprehensive technical data specifically for GSS
+    \"{gss_name}\" located at coordinates {gss_coordinates}. Focus on:\n\n**Target
+    GSS Infrastructure Details:**\n- Exact transformer configurations and ratings
+    (132/33kV, 132/11kV)\n- Current bay configuration and spare bay availability  \n-
+    Incoming and outgoing 132kV line details and thermal ratings\n- Current load levels
+    and available headroom capacity\n- Protection system specifications and spare
+    bay provisions\n- Switchyard layout and available land for bay expansion\n\n**Connection
+    Infrastructure Assessment:**\n- Distance to load centers and power evacuation
+    routes\n- Grid connectivity and network topology around this GSS\n- Current utilization
+    percentages and loading patterns\n- Historical data on load growth and peak demand\n\nSearch
+    CSPTCL websites, official documents, and technical databases specifically for
+    this GSS location."
+  expected_output: |-
+    Complete technical profile of GSS "{gss_name}" including:
+    - Transformer specifications (MVA ratings, voltage ratios, current loading)
+    - Bay configuration (total bays, spare bays, expansion capability)
+    - 132kV line data (conductor types, thermal limits, current loading)
+    - Load profile and available headroom for solar integration
+    - Protection system details and connection requirements
+    - Infrastructure constraints and expansion potential
+    - Source references for all extracted data
+  agent: target_gss_data_specialist
+track_gss_infrastructure_development:
+  description: "Monitor and analyze current and planned infrastructure developments
+    specifically affecting GSS \"{gss_name}\". Search for:\n\n**Current Development
+    Projects:**\n- Ongoing bay addition projects at this GSS\n- Transformer upgrade
+    or replacement projects  \n- Line extension or conductor upgrade projects\n- Protection
+    system modernization initiatives\n\n**Planned Enhancements:**\n- Approved tenders
+    for GSS expansion\n- Future capacity augmentation plans\n- Grid strengthening
+    projects affecting this location\n- Timeline for infrastructure improvements\n\n**Impact
+    on Solar Connection:**\n- How current projects affect connection opportunities\n-
+    Timeline alignment with solar project development\n- Enhanced capacity post-development
+    completion\n- Cost implications of connecting during vs. after development"
+  expected_output: "Infrastructure development report for GSS \"{gss_name}\" including:\n-
+    Current ongoing projects and their impact on connection feasibility\n- Planned
+    expansions and enhancement timeline\n- Post-development connection capacity improvements
+    \ \n- Timeline recommendations for optimal connection window\n- Cost-benefit analysis
+    of connecting now vs. waiting for expansions\n- Project status updates and completion
+    schedules"
+  agent: gss_infrastructure_development_tracker
+analyze_gss_evacuation_capacity:
+  description: |-
+    Perform detailed evacuation feasibility analysis for connecting {solar_capacity} MW solar project to GSS "{gss_name}". Calculate:
+
+    **Power Evacuation Analysis:**
+    - Current transformer loading vs. available headroom for {solar_capacity} MW
+    - 132kV line thermal capacity and loading margins
+    - N-1 contingency analysis (single transformer/line outage scenarios)
+    - Voltage stability and reactive power requirements
+    - Short circuit analysis and fault current contributions
+
+    **Grid Integration Assessment:**
+    - Protection system coordination for solar integration
+    - Power quality impact assessment (harmonics, flicker)
+    - Grid code compliance requirements at this specific GSS
+    - Optimal connection configuration (dedicated bay vs. shared)
+
+    **Evacuation Constraints Analysis:**
+    - Maximum evacuation capacity from this GSS
+    - Bottlenecks in downstream network topology
+    - Seasonal and daily evacuation pattern variations
+    - Required infrastructure modifications for {solar_capacity} MW
+  expected_output: |-
+    Comprehensive evacuation feasibility report for GSS "{gss_name}" including:
+    - Available evacuation headroom in MW and percentage
+    - Transformer and line loading analysis with {solar_capacity} MW addition
+    - Grid stability assessment and voltage impact
+    - Protection coordination requirements and modifications needed
+    - Maximum safe evacuation capacity determination
+    - Infrastructure upgrade requirements and estimated costs
+    - GO/NO-GO recommendation on evacuation feasibility
+  agent: gss_evacuation_analysis_expert
+  context:
+  - extract_target_gss_technical_data
+  - track_gss_infrastructure_development
+gss_connection_feasibility_decision:
+  description: |-
+    Provide final feasibility assessment and GO/NO-GO decision for connecting {solar_capacity} MW solar project to GSS "{gss_name}". Integrate all technical, commercial, and regulatory factors to deliver clear recommendation:
+
+    **Final Feasibility Assessment:**
+    - Technical feasibility summary based on evacuation analysis
+    - Connection cost estimates and commercial viability
+    - Regulatory approval requirements and timeline
+    - Risk assessment and mitigation strategies
+    - Alternative solutions if direct connection not feasible
+
+    **Decision Framework:**
+    - Clear GO/NO-GO recommendation with supporting rationale
+    - Critical constraints that could prevent successful connection
+    - Required modifications and their feasibility
+    - Timeline estimates for connection establishment
+    - Comparison with industry benchmarks and best practices
+  expected_output: "**GSS CONNECTION FEASIBILITY ASSESSMENT**\n\n**EXECUTIVE DECISION:
+    GO/NO-GO**\nClear recommendation with supporting rationale\n\n**GSS TECHNICAL
+    PROFILE**\n- GSS Name: {gss_name}\n- Location: {gss_coordinates}  \n- Current
+    capacity utilization and available headroom\n- Infrastructure readiness score\n\n**EVACUATION
+    FEASIBILITY ANALYSIS**\n- Maximum safe evacuation capacity from this GSS\n- Impact
+    of {solar_capacity} MW addition on grid stability\n- Required infrastructure modifications\n-
+    Technical constraints and solutions\n\n**CONNECTION REQUIREMENTS**\n- Bay modification/addition
+    requirements\n- Protection system upgrades needed\n- Estimated connection costs\n-
+    Regulatory approval timeline\n\n**RISK ASSESSMENT**\n- Technical risks and mitigation
+    strategies\n- Commercial viability analysis\n- Alternative connection options
+    if not feasible\n\n**FINAL RECOMMENDATION**\n- GO: Proceed with confidence - clear
+    path to connection\n- CONDITIONAL GO: Proceed with specific requirements/modifications
+    \ \n- NO-GO: Not feasible - recommend alternative GSS\n\n**NEXT STEPS**\nAction
+    plan based on final recommendation"
+  agent: gss_connection_feasibility_expert
+  context:
+  - analyze_gss_evacuation_capacity

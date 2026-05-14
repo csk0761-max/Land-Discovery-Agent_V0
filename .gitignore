@@ -25,11 +25,15 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-venv/
-.venv/
+venv*/
+.venv*
+
 
 # Application Specific Data
 rag_db.json
+rag_store.sqlite3
+rag_store.sqlite3-shm
+rag_store.sqlite3-wal
 output.txt
 advanced_agent_output.md
 agent_output.md
@@ -43,3 +47,6 @@ test_response.json
 
 # OS Data
 .DS_Store
+
+# Local Environments and Scratch
+scratch/

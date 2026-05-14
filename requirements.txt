@@ -1,4 +1,4 @@
-google-genai
+openai
 fastapi
 uvicorn
 pydantic
@@ -6,3 +6,10 @@ geopy
 overpy
 earthengine-api
 python-dotenv
+pillow
+pytest
+gunicorn
+crewai
+langchain-openai
+playwright
+python-multipart

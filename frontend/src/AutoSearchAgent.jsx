@@ -13,9 +13,11 @@ import {
     Search, Zap, Wind, Sun, MapPin, AlertCircle,
     FileText, Download, Loader, ChevronRight, BrainCircuit,
     SlidersHorizontal, Layers, FileDown, FileCode,
-    Maximize2, Minimize2
+    Maximize2, Minimize2, Filter, Target, Radar, Route, Compass, Sliders
 } from 'lucide-react';
+import Logo from './Logo';
 import html2pdf from 'html2pdf.js';
+import { adminHeaders, apiUrl, authHeaders } from './api';
 import './AutoSearchAgent.css';
 
 // Fix Leaflet default icon
@@ -84,7 +86,7 @@ const STEPS = [
     'Generating AI-ranked report with Gemini…',
 ];
 
-export default function AutoSearchAgent() {
+export default function AutoSearchAgent({ setActiveTab }) {
     const [stateName, setStateName] = useState('Rajasthan');
     const [districtName, setDistrictName] = useState('');
     const [projectType, setProjectType] = useState('solar');
@@ -109,6 +111,7 @@ export default function AutoSearchAgent() {
     const [report, setReport] = useState('');
     const [candidates, setCandidates] = useState([]);
     const [selectedCandidate, setSelectedCandidate] = useState(null);
+    const [candidateFilter, setCandidateFilter] = useState('top5');
     const [isExpanded, setIsExpanded] = useState(false);
     const reportRef = useRef(null);
 
@@ -122,9 +125,9 @@ export default function AutoSearchAgent() {
         setIsSubmittingFeedback(true);
         setFeedbackSuccess(false);
         try {
-            const resp = await fetch('http://localhost:8000/feedback', {
+            const resp = await fetch(apiUrl('/feedback'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...adminHeaders() },
                 body: JSON.stringify({
                     context: `Auto Search for ${projectType} in ${districtName || ''} ${stateName}. Capacity: ${capacityMw}MW.`,
                     correction: feedbackText
@@ -164,7 +167,7 @@ export default function AutoSearchAgent() {
                 // Use a default center if we haven't searched yet, or the current center
                 const targetLat = searchCenter?.lat || 20.5;
                 const targetLon = searchCenter?.lon || 78.9;
-                const res = await fetch(`http://localhost:8000/layers/${layerId}/tile-url?lat=${targetLat}&lon=${targetLon}&area_acres=100`);
+                const res = await fetch(apiUrl(`/layers/${layerId}/tile-url?lat=${targetLat}&lon=${targetLon}&area_acres=100`));
                 if(res.ok) {
                     const data = await res.json();
                     setLayerUrls(prev => ({...prev, [layerId]: data.tileUrl}));
@@ -208,9 +211,9 @@ export default function AutoSearchAgent() {
                 weights: weights
             };
 
-            const res = await fetch('http://localhost:8000/auto-search', {
+            const res = await fetch(apiUrl('/auto-search'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...authHeaders() },
                 body: JSON.stringify(payload),
             });
 
@@ -224,6 +227,7 @@ export default function AutoSearchAgent() {
             console.log('[AutoSearch] candidates sample:', data.candidates?.[0]);
             setReport(data.report);
             setCandidates(data.candidates || []);
+            setSelectedCandidate(data.candidates?.[0] || null);
             setSearchCenter(data.search_center || null);
         } catch (err) {
             setError(err.message || 'An error occurred during auto-search.');
@@ -234,13 +238,30 @@ export default function AutoSearchAgent() {
     };
 
     const handleDownloadPDF = () => {
-        if (!reportRef.current) return;
+        const el = reportRef.current;
+        if (!el) return;
+
+        const originalClass = el.className;
+        const originalBg = el.style.backgroundColor;
+        const originalColor = el.style.color;
+        const originalPadding = el.style.padding;
+        
+        el.className = originalClass + ' as-report-expanded';
+        el.style.backgroundColor = '#ffffff';
+        el.style.color = '#0f172a';
+        el.style.padding = '40px';
+
         html2pdf().set({
             margin: [10, 10],
             filename: `auto_search_report_${Date.now()}.pdf`,
-            html2canvas: { scale: 2, useCORS: true },
+            html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', allowTaint: true },
             jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
-        }).from(reportRef.current).save();
+        }).from(el).save().then(() => {
+            el.className = originalClass;
+            el.style.backgroundColor = originalBg;
+            el.style.color = originalColor;
+            el.style.padding = originalPadding;
+        });
     };
 
     const exportToCSV = () => {
@@ -302,395 +323,269 @@ export default function AutoSearchAgent() {
 
     const mapCenter = searchCenter ? [searchCenter.lat, searchCenter.lon] : [20.5937, 78.9629];
     const radiusMeters = searchCenter?.radius_km ? searchCenter.radius_km * 1000 : 0;
+    const visibleCandidates = (() => {
+        if (!candidates.length) return [];
+        if (candidateFilter === 'top5') return candidates.slice(0, 5);
+        if (candidateFilter === 'grid') return candidates.filter((c) => (c.substation?.distance_km ?? Infinity) <= 10);
+        if (candidateFilter === 'balanced') return [...candidates]
+            .sort((a, b) => ((b.score || 0) - (a.score || 0)) + ((a.substation?.distance_km || 999) - (b.substation?.distance_km || 999)))
+            .slice(0, 5);
+        return candidates;
+    })();
+    const selectedCandidateInsight = selectedCandidate
+        ? [
+            { label: 'Score', value: `${selectedCandidate.score || 'NA'}/100` },
+            { label: 'Land', value: selectedCandidate.land_type || 'Unknown' },
+            { label: 'Grid distance', value: selectedCandidate.substation?.distance_km ? `${selectedCandidate.substation.distance_km} km` : 'Unavailable' },
+            { label: 'Tx route', value: selectedCandidate.transmission?.distance_km ? `${selectedCandidate.transmission.distance_km} km` : 'Unavailable' },
+        ]
+        : [];
+    const filterButtons = [
+        { id: 'top5', label: 'Top 5' },
+        { id: 'grid', label: 'Closest to GSS' },
+        { id: 'balanced', label: 'Balanced picks' },
+        { id: 'all', label: 'All candidates' },
+    ];
 
     return (
-        <div className="auto-search-container">
-            {/* Left: Form */}
-            <div className="auto-search-left">
-                <div className="glass-card auto-search-form-card">
-                    <div className="as-section-header">
-                        <Search size={18} color="var(--primary)" />
-                        <span>Search Parameters</span>
+        <div className="gss-engine-container">
+            <div className="gss-sidebar">
+                <div className="gss-header">
+                    <button onClick={() => window.location.href='/'} className="back-btn"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg> Back to Hub</button>
+                    <div style={{ margin: '1rem 0' }}>
+                        <Logo width="160px" />
                     </div>
-
-                    <form onSubmit={handleSearch} className="as-form">
-                        <div className="as-field-group">
-                            <label className="as-label">
-                                <MapPin size={13} /> Search Region
-                            </label>
-                            <div className="as-row">
-                                <input
-                                    className="input-field"
-                                    placeholder={customPolygon.length > 0 ? "Polygon mode active" : "State (e.g. Rajasthan)"}
-                                    value={stateName}
-                                    onChange={e => setStateName(e.target.value)}
-                                    required={customPolygon.length === 0}
-                                    disabled={customPolygon.length > 0}
-                                    style={customPolygon.length > 0 ? { opacity: 0.5 } : {}}
-                                />
-                                <input
-                                    className="input-field"
-                                    placeholder={customPolygon.length > 0 ? "Polygon mode active" : "District (Optional)"}
-                                    value={districtName}
-                                    onChange={e => setDistrictName(e.target.value)}
-                                    disabled={customPolygon.length > 0}
-                                    style={customPolygon.length > 0 ? { opacity: 0.5 } : {}}
-                                />
-                            </div>
-                        </div>
-
-                        <div className="as-field-group">
-                            <label className="as-label">Project Type</label>
-                            <div className="as-type-toggle">
-                                {[['solar', '☀️ Solar'], ['wind', '💨 Wind'], ['both', '⚡ Both']].map(([val, label]) => (
-                                    <button
-                                        key={val}
-                                        type="button"
-                                        className={`as-type-btn ${projectType === val ? 'active' : ''}`}
-                                        onClick={() => setProjectType(val)}
-                                    >
-                                        {label}
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
-
-                        <div className="as-row">
-                            <div className="as-field-group">
-                                <label className="as-label">
-                                    <Zap size={13} /> Capacity (MW)
-                                </label>
-                                <input
-                                    className="input-field"
-                                    type="number" min="1"
-                                    placeholder="e.g. 100"
-                                    value={capacityMw}
-                                    onChange={e => setCapacityMw(e.target.value)}
-                                    required
-                                />
-                            </div>
-                            <div className="as-field-group">
-                                <label className="as-label">
-                                    <MapPin size={13} /> Area (acres)
-                                </label>
-                                <input
-                                    className="input-field"
-                                    type="number" min="1"
-                                    placeholder="e.g. 500"
-                                    value={areaAcres}
-                                    onChange={e => setAreaAcres(e.target.value)}
-                                    required
-                                />
-                            </div>
-                        </div>
-
-                        <div className="as-field-group">
-                            <label className="as-label">
-                                <Zap size={13} /> Preferred Substation (optional)
-                            </label>
-                            <input
-                                className="input-field"
-                                placeholder="e.g. Ramgarh 220kV"
-                                value={substationQuery}
-                                onChange={e => setSubstationQuery(e.target.value)}
-                            />
-                        </div>
-
-                        <div className="as-advanced-toggle" onClick={() => setShowAdvanced(!showAdvanced)}>
-                            <SlidersHorizontal size={14} /> 
-                            <span>{showAdvanced ? 'Hide Advanced Settings' : 'Show Advanced Settings'}</span>
-                        </div>
-                        
-                        {showAdvanced && (
-                            <div className="as-advanced-panel">
-                                <div className="weight-slider-row">
-                                    <label>Topography <span>{weights.slope}%</span></label>
-                                    <input type="range" min="0" max="100" value={weights.slope} onChange={(e) => setWeights({...weights, slope: parseInt(e.target.value)})} />
-                                </div>
-                                <div className="weight-slider-row">
-                                    <label>Land Use Profile <span>{weights.land}%</span></label>
-                                    <input type="range" min="0" max="100" value={weights.land} onChange={(e) => setWeights({...weights, land: parseInt(e.target.value)})} />
-                                </div>
-                                <div className="weight-slider-row">
-                                    <label>Resource <span>{weights.resource}%</span></label>
-                                    <input type="range" min="0" max="100" value={weights.resource} onChange={(e) => setWeights({...weights, resource: parseInt(e.target.value)})} />
-                                </div>
-                                <div className="weight-slider-row">
-                                    <label>Restrictions <span>{weights.environment}%</span></label>
-                                    <input type="range" min="0" max="100" value={weights.environment} onChange={(e) => setWeights({...weights, environment: parseInt(e.target.value)})} />
-                                </div>
-                            </div>
-                        )}
-
-                        <button className="btn-primary as-submit" type="submit" disabled={loading}>
-                            {loading ? (
-                                <><Loader size={16} className="spin-inline" /> Searching…</>
-                            ) : (
-                                <><Search size={16} /> Run Auto Search</>
-                            )}
-                        </button>
-                    </form>
-                </div>
-
-                {/* Candidate List */}
-                {candidates.length > 0 && (
-                    <div className="glass-card candidate-list-card">
-                        <div className="as-section-header">
-                            <FileText size={16} color="var(--primary)" />
-                            <span>Top {candidates.length} Sites Found</span>
-                        </div>
-                        <div className="candidate-list">
-                            {candidates.map(c => {
-                                const score = c.score;
-                                const color = score >= 70 ? '#22c55e' : score >= 50 ? '#f59e0b' : '#94a3b8';
-                                return (
-                                    <div
-                                        key={c.rank}
-                                        className={`candidate-row ${selectedCandidate?.rank === c.rank ? 'selected' : ''}`}
-                                        onClick={() => setSelectedCandidate(c)}
-                                    >
-                                        <div className="candidate-rank-badge" style={{ background: color }}>
-                                            #{c.rank}
-                                        </div>
-                                        <div className="candidate-info">
-                                            <span className="candidate-coords">
-                                                {Number(c.lat).toFixed(4)}, {Number(c.lon).toFixed(4)}
-                                            </span>
-                                            <span className="candidate-meta">
-                                                {c.land_type} · Slope {c.slope}°
-                                                {c.substation?.name && ` · ${c.substation.name}`}
-                                            </span>
-                                        </div>
-                                        <div className="candidate-score" style={{ color }}>
-                                            {score}<span>/100</span>
-                                        </div>
-                                        <ChevronRight size={14} color="#94a3b8" />
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    </div>
-                )}
-            </div>
-
-            {/* Center: Map */}
-            <div className="auto-search-center glass-card as-map-card">
-                <div className="as-map-header">
-                    <span className="as-map-title">
-                        <MapPin size={15} color="var(--primary)" /> Site Map
-                    </span>
-                    <div className="as-map-legend">
-                        <span><span className="legend-dot green" />Top site</span>
-                        <span><span className="legend-dot amber" />Good site</span>
-                        <span><span className="legend-dot gray" />Fair site</span>
-                        <span>⚡ Substation</span>
+                    <div className="gss-title">
+                        <h2>Land Discovery Platform</h2>
+                        <p>Real-time GIS intelligence</p>
                     </div>
                 </div>
                 
-                {/* Custom Layer Control */}
-                <div className="custom-layer-control">
-                    <div className="layer-title"><Layers size={14}/> Live API Overlays</div>
-                    <label className="layer-label"><input type="checkbox" checked={activeLayers.slope} onChange={() => toggleLayer('slope')} /> Terrain Slope</label>
-                    <label className="layer-label"><input type="checkbox" checked={activeLayers.land_cover} onChange={() => toggleLayer('land_cover')} /> Land Cover</label>
-                    <label className="layer-label"><input type="checkbox" checked={activeLayers.solar_ghi} onChange={() => toggleLayer('solar_ghi')} /> Solar GHI</label>
+                <div className="agent-tabs">
+                    <button className="agent-tab-btn" onClick={() => {if(setActiveTab) setActiveTab('parcel')}}><MapPin size={16} /> Parcel Analysis</button>
+                    <button className="agent-tab-btn active"><Search size={16} /> Auto Search</button>
                 </div>
-
-                <div className="as-map-container">
-                    <MapContainer
-                        center={mapCenter}
-                        zoom={8}
-                        style={{ height: '100%', width: '100%' }}
-                    >
-                        {activeLayers.slope && layerUrls.slope && <TileLayer url={layerUrls.slope} opacity={0.5} zIndex={400} attribution="Copernicus DEM 30m" />}
-                        {activeLayers.land_cover && layerUrls.land_cover && <TileLayer url={layerUrls.land_cover} opacity={0.6} zIndex={401} attribution="Google Dynamic World" />}
-                        {activeLayers.solar_ghi && layerUrls.solar_ghi && <TileLayer url={layerUrls.solar_ghi} opacity={0.5} zIndex={402} attribution="MODIS MCD18A1" />}
-
-                        <TileLayer
-                            attribution='&copy; <a href="https://maps.google.com">Google Maps Satellite</a>'
-                            url="https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"
-                            maxZoom={20}
-                        />
-                        <MapFitter
-                            candidates={candidates}
-                            searchCenter={searchCenter}
-                        />
-                        
-                        <FeatureGroup>
-                            <EditControl
-                                position="topright"
-                                onCreated={handleCreatePolygon}
-                                onDeleted={handleDeletePolygon}
-                                draw={{
-                                    rectangle: false, circle: false, circlemarker: false, marker: false, polyline: false,
-                                    polygon: { allowIntersection: false, drawError: { color: '#e1e100', message: "Intersection" }, shapeOptions: { color: '#f59e0b', weight: 3, fillOpacity: 0.2 } }
-                                }}
-                            />
-                        </FeatureGroup>
-
-                        {/* Search radius circle */}
-                        {searchCenter && radiusMeters > 0 && (
-                            <Circle
-                                center={mapCenter}
-                                radius={radiusMeters}
-                                pathOptions={{ color: '#006cb5', fillColor: '#006cb5', fillOpacity: 0.06, dashArray: '6,4' }}
-                            />
-                        )}
-
-                        {/* Candidate markers + transmission lines + substation markers */}
-                        {candidates.map(c => (
-                            <React.Fragment key={c.rank}>
-                                {/* Transmission line */}
-                                {c.transmission?.waypoints?.length > 1 && (
-                                    <Polyline
-                                        positions={c.transmission.waypoints}
-                                        pathOptions={{
-                                            color: selectedCandidate?.rank === c.rank ? '#006cb5' : '#94a3b8',
-                                            weight: selectedCandidate?.rank === c.rank ? 2.5 : 1.5,
-                                            dashArray: '5,5',
-                                            opacity: selectedCandidate?.rank === c.rank ? 0.9 : 0.5,
-                                        }}
-                                    />
-                                )}
-
-                                {/* Substation marker */}
-                                {c.substation?.lat && (
-                                    <Marker
-                                        position={[c.substation.lat, c.substation.lon]}
-                                        icon={substationIcon}
-                                    >
-                                        <Popup>
-                                            <strong>⚡ {c.substation.name}</strong><br />
-                                            {c.substation.distance_km} km from Site #{c.rank}
-                                        </Popup>
-                                    </Marker>
-                                )}
-
-                                {/* Site Polygon (Requested Acreage Boundary) */}
-                                {c.polygon && (
-                                    <Polygon
-                                        positions={c.polygon}
-                                        pathOptions={{
-                                            color: selectedCandidate?.rank === c.rank ? '#006cb5' : (c.score >= 70 ? '#22c55e' : c.score >= 50 ? '#f59e0b' : '#94a3b8'),
-                                            fillColor: selectedCandidate?.rank === c.rank ? '#006cb5' : (c.score >= 70 ? '#22c55e' : c.score >= 50 ? '#f59e0b' : '#94a3b8'),
-                                            fillOpacity: selectedCandidate?.rank === c.rank ? 0.4 : 0.2,
-                                            weight: selectedCandidate?.rank === c.rank ? 3 : 2
-                                        }}
-                                        eventHandlers={{ click: () => setSelectedCandidate(c) }}
-                                    >
-                                        <Popup>
-                                            <strong>Site #{c.rank} — Score: {c.score}/100</strong><br />
-                                            📍 {Number(c.lat).toFixed(5)}, {Number(c.lon).toFixed(5)}<br />
-                                            🏔️ Slope: {c.slope}°<br />
-                                            🌿 Land: {c.land_type}<br />
-                                            ☀️ GHI: {c.ghi} kWh/m²/day<br />
-                                            💨 Wind: {c.wind} m/s<br />
-                                            ⚡ Substation: {c.substation?.name || 'N/A'} ({c.substation?.distance_km ?? '?'} km)<br />
-                                            🛣️ Tx Route: {c.transmission?.distance_km ?? '?'} km ({c.transmission?.difficulty})<br />
-                                            📐 Area: {areaAcres} acres
-                                        </Popup>
-                                    </Polygon>
-                                )}
-
-                                {/* Numbered Center Marker */}
-                                <Marker
-                                    position={[c.lat, c.lon]}
-                                    icon={createRankedIcon(c.rank, c.score)}
-                                    eventHandlers={{ click: () => setSelectedCandidate(c) }}
-                                    interactive={false} // Let the polygon under it handle the click/popup
-                                />
-                            </React.Fragment>
-                        ))}
-                    </MapContainer>
-                </div>
-            </div>
-
-            {/* Right: Report Panel */}
-            <div className={`auto-search-right glass-card as-report-card ${isExpanded ? 'as-report-expanded' : ''}`}>
-                {error && (
-                    <div className="error-message">
-                        <AlertCircle size={18} /> {error}
-                    </div>
-                )}
-
-                {!report && !loading && !error && (
-                    <div className="as-placeholder">
-                        <Search size={56} color="#94a3b8" strokeWidth={1} />
-                        <h3>Awaiting Auto Search</h3>
-                        <p>Set your parameters and click <strong>Run Auto Search</strong> to identify the best renewable energy sites in the area.</p>
-                    </div>
-                )}
-
-                {loading && (
-                    <div className="as-loading">
-                        <div className="loader dark" style={{ width: 40, height: 40, borderWidth: 4 }} />
-                        <h3>Scanning Search Area…</h3>
-                        <div className="as-steps">
-                            {STEPS.map((step, i) => (
-                                <div key={i} className={`as-step ${i < loadingStep ? 'done' : i === loadingStep ? 'active' : 'pending'}`}>
-                                    <span className="as-step-dot" />
-                                    <span>{step}</span>
+                
+                <div className="sidebar-scrollable">
+                    <div className="glass-card">
+                        <div className="section-heading compact">
+                            <div>
+                                <span className="section-step">Step 1</span>
+                                <h3><Search size={18} /> Define search</h3>
+                            </div>
+                            <span className="section-note">Set market, technology, and search footprint</span>
+                        </div>
+                        <div className="quick-insights-grid report-summary-grid">
+                            <div className="quick-insight-card tone-neutral">
+                                <span className="quick-insight-label">State</span>
+                                <strong>{stateName || 'Select a state'}</strong>
+                            </div>
+                            <div className="quick-insight-card tone-neutral">
+                                <span className="quick-insight-label">Technology</span>
+                                <strong>{projectType}</strong>
+                            </div>
+                            <div className="quick-insight-card tone-neutral">
+                                <span className="quick-insight-label">Capacity</span>
+                                <strong>{capacityMw} MW</strong>
+                            </div>
+                            <div className="quick-insight-card tone-neutral">
+                                <span className="quick-insight-label">Target area</span>
+                                <strong>{areaAcres} acres</strong>
+                            </div>
+                        </div>
+                        <form onSubmit={handleSearch} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                            <div className="input-group">
+                                <label className="label-wrap">Region</label>
+                                <div style={{display: 'flex', gap: '0.5rem'}}>
+                                    <input className="input-field" placeholder="State" value={stateName} onChange={e => setStateName(e.target.value)} required={customPolygon.length === 0} disabled={customPolygon.length > 0} />
+                                    <input className="input-field" placeholder="District" value={districtName} onChange={e => setDistrictName(e.target.value)} disabled={customPolygon.length > 0} />
                                 </div>
-                            ))}
-                        </div>
-                        <p className="as-loading-note">This may take 3–5 minutes while GEE processes the search grid.</p>
-                    </div>
-                )}
-
-                {report && !loading && (
-                    <div className="as-report-body" style={{ animation: 'fadeIn 0.5s ease-out' }}>
-                        <div className="as-report-header">
-                            <h2>Auto Search Report</h2>
-                            <div style={{ display: 'flex', gap: '0.5rem', marginTop: 0 }}>
-                                <button onClick={() => setIsExpanded(!isExpanded)} className="btn-secondary" style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.85rem' }}>
-                                    {isExpanded ? <><Minimize2 size={14} /> Collapse</> : <><Maximize2 size={14} /> Expand</>}
-                                </button>
-                                <button onClick={exportToCSV} className="btn-secondary" style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.85rem' }}>
-                                    <FileDown size={14} /> CSV
-                                </button>
-                                <button onClick={exportToKML} className="btn-secondary" style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.85rem' }}>
-                                    <FileCode size={14} /> KML
-                                </button>
-                                <button onClick={handleDownloadPDF} className="btn-primary" style={{ width: 'auto', padding: '0.4rem 0.8rem', fontSize: '0.85rem' }}>
-                                    <Download size={14} /> PDF
-                                </button>
                             </div>
-                        </div>
-                        <div className="markdown-body" ref={reportRef} style={{ background: '#fff', padding: '1.5rem', borderRadius: 10, border: '1px solid #e2e8f0' }}>
-                            <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
-                        </div>
-                        
-                        {/* RAG / Human-In-The-Loop Feedback Panel */}
-                        <div className="hitl-feedback-panel glass-card" style={{ marginTop: '2rem', padding: '1rem', border: '1px solid rgba(59, 130, 246, 0.4)', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.7)' }}>
-                            <h4 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: 0, marginBottom: '0.5rem', color: 'var(--primary-hover)', fontSize: '0.95rem' }}>
-                            <BrainCircuit size={16} /> Human-In-The-Loop AI Memory
-                            </h4>
-                            <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.75rem', lineHeight: 1.4 }}>
-                            Provide expert feedback below to teach the AI what to look for when evaluating similar future regions. This insight will be permanently stored and retrieved via RAG.
-                            </p>
-                            <textarea 
-                                className="form-input" 
-                                rows={3} 
-                                value={feedbackText} 
-                                onChange={(e) => setFeedbackText(e.target.value)} 
-                                placeholder="E.g. In this specific region, a slope up to 12 degrees is perfectly acceptable..." 
-                                style={{ resize: 'vertical', minHeight: '60px' }}
-                            />
-                            <div style={{ display: 'flex', alignItems: 'center', marginTop: '0.75rem', gap: '1rem' }}>
-                            <button 
-                                className="btn-primary" 
-                                onClick={submitFeedback}
-                                disabled={!feedbackText.trim() || isSubmittingFeedback}
-                                style={{ width: 'auto', padding: '0.5rem 1.25rem', marginTop: 0 }}
-                            >
-                                {isSubmittingFeedback ? 'Memorizing...' : 'Teach AI'}
+                            <div className="input-group">
+                                <label className="label-wrap">Project Type</label>
+                                <select className="input-field" value={projectType} onChange={e => setProjectType(e.target.value)}>
+                                    <option value="solar">Solar</option>
+                                    <option value="wind">Wind</option>
+                                    <option value="both">Both</option>
+                                </select>
+                            </div>
+                            <div style={{display: 'flex', gap: '0.5rem'}}>
+                                <div className="input-group">
+                                    <label className="label-wrap">Capacity (MW)</label>
+                                    <input className="input-field" type="number" min="1" value={capacityMw} onChange={e => setCapacityMw(e.target.value)} required />
+                                </div>
+                                <div className="input-group">
+                                    <label className="label-wrap">Area (acres)</label>
+                                    <input className="input-field" type="number" min="1" value={areaAcres} onChange={e => setAreaAcres(e.target.value)} required />
+                                </div>
+                            </div>
+                            <div className="input-group">
+                                <label className="label-wrap">Preferred substation or corridor</label>
+                                <input className="input-field" placeholder="Optional substation, city, or corridor keyword" value={substationQuery} onChange={e => setSubstationQuery(e.target.value)} />
+                            </div>
+                            <div className="glass-card nested-card">
+                                <div className="section-heading compact">
+                                    <div>
+                                        <span className="section-step">Step 2</span>
+                                        <h3><SlidersHorizontal size={18} /> Tune ranking</h3>
+                                    </div>
+                                    <span className="section-note">Adjust what the model should prioritize</span>
+                                </div>
+                                <div className="as-advanced-panel">
+                                    {Object.entries(weights).map(([key, value]) => (
+                                        <div key={key} className="weight-slider-row">
+                                            <label>
+                                                <span>{key}</span>
+                                                <strong>{value}</strong>
+                                            </label>
+                                            <input
+                                                type="range"
+                                                min="0"
+                                                max="100"
+                                                value={value}
+                                                onChange={(e) => setWeights((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+                                            />
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                            <button className="btn-primary" type="submit" disabled={loading}>
+                                {loading ? <><div className="loader"></div> Searching…</> : <><Search size={16} /> Run Auto Search</>}
                             </button>
-                            {feedbackSuccess && <span style={{ color: '#22c55e', fontSize: '0.85rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.25rem' }}>✓ Rule Memorized & Distributed</span>}
+                        </form>
+                    </div>
+
+                    {candidates.length > 0 && (
+                        <div className="glass-card">
+                            <div className="section-heading compact">
+                                <div>
+                                    <span className="section-step">Step 3</span>
+                                    <h3><Target size={18} /> Ranked candidates</h3>
+                                </div>
+                                <span className="section-note">Filter by strategy and inspect the strongest options</span>
+                            </div>
+                            <div className="candidate-filter-row">
+                                {filterButtons.map((button) => (
+                                    <button
+                                        key={button.id}
+                                        type="button"
+                                        className={`filter-chip ${candidateFilter === button.id ? 'active' : ''}`}
+                                        onClick={() => setCandidateFilter(button.id)}
+                                    >
+                                        <Filter size={12} /> {button.label}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="candidate-list">
+                                {visibleCandidates.map(c => (
+                                    <div key={c.rank} className={`candidate-row ${selectedCandidate?.rank === c.rank ? 'selected' : ''}`} onClick={() => setSelectedCandidate(c)}>
+                                        <div className="candidate-rank-badge" style={{ background: c.score >= 70 ? '#10b981' : '#f59e0b' }}>#{c.rank}</div>
+                                        <div className="candidate-info">
+                                            <span className="candidate-coords">{Number(c.lat).toFixed(3)}, {Number(c.lon).toFixed(3)}</span>
+                                            <span className="candidate-meta">{c.land_type || 'Unknown land'} • {c.substation?.distance_km ? `${c.substation.distance_km} km to GSS` : 'GSS unknown'}</span>
+                                        </div>
+                                        <div className="candidate-score">{c.score}<span>/100</span></div>
+                                    </div>
+                                ))}
                             </div>
                         </div>
+                    )}
 
-                    </div>
-                )}
+                    {selectedCandidate && (
+                        <div className="glass-card selected-candidate-panel">
+                            <div className="section-heading compact">
+                                <div>
+                                    <span className="section-step">Focus</span>
+                                    <h3><Radar size={18} /> Site #{selectedCandidate.rank}</h3>
+                                </div>
+                                <span className="section-note">Quick read on why this site surfaced</span>
+                            </div>
+                            <div className="quick-insights-grid">
+                                {selectedCandidateInsight.map((item) => (
+                                    <div key={item.label} className="quick-insight-card tone-neutral">
+                                        <span className="quick-insight-label">{item.label}</span>
+                                        <strong>{item.value}</strong>
+                                    </div>
+                                ))}
+                            </div>
+                            <div className="selected-candidate-callout">
+                                <div><Sun size={14} /> Resource signal: {selectedCandidate.ghi || 'NA'} GHI</div>
+                                <div><Wind size={14} /> Wind signal: {selectedCandidate.wind || 'NA'}</div>
+                                <div><Route size={14} /> Route complexity: {selectedCandidate.transmission?.distance_km ? `${selectedCandidate.transmission.distance_km} km estimated line` : 'Awaiting transmission estimate'}</div>
+                            </div>
+                        </div>
+                    )}
+                    
+                    {(report || loading) && (
+                        <div className="glass-card">
+                           {loading && (
+                                <div style={{textAlign: 'center', color: '#38bdf8'}}>
+                                    <div className="loader" style={{ margin: '0 auto 10px', borderColor: '#0284c7', borderTopColor: '#38bdf8' }}></div>
+                                    <p>Scanning Region...</p>
+                                </div>
+                           )}
+                           {report && !loading && (
+                               <div>
+                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                                   <h3 style={{ color: '#38bdf8', margin: 0 }}>Report</h3>
+                                   <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                       <button onClick={() => setIsExpanded(!isExpanded)} className="btn-secondary" style={{ padding: '0.4rem' }}>
+                                           {isExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                                       </button>
+                                       <button onClick={handleDownloadPDF} className="btn-primary" style={{ width: 'auto', padding: '0.4rem', fontSize: '0.8rem' }}><Download size={14} /></button>
+                                   </div>
+                                 </div>
+                                 <div className="markdown-body" ref={reportRef}>
+                                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
+                                 </div>
+                               </div>
+                           )}
+                        </div>
+                    )}
+                </div>
             </div>
+
+            <div className="gss-map-container">
+                <div className="map-status-bar">
+                    <div className="map-status-pill"><MapPin size={14} /> {stateName || 'State pending'}</div>
+                    <div className="map-status-pill"><Target size={14} /> {candidates.length} candidates</div>
+                    <div className="map-status-pill"><Zap size={14} /> {capacityMw} MW</div>
+                    <div className="map-status-pill"><Layers size={14} /> {Object.values(activeLayers).filter(Boolean).length} overlays</div>
+                </div>
+                <MapContainer center={mapCenter} zoom={8} style={{ height: '100%', width: '100%' }}>
+                    <TileLayer url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" maxZoom={20} attribution="Esri Satellite" />
+                    <MapFitter candidates={candidates} searchCenter={searchCenter} />
+                    <FeatureGroup>
+                        <EditControl position="topright" onCreated={handleCreatePolygon} onDeleted={handleDeletePolygon} draw={{ rectangle: false, circle: false, circlemarker: false, marker: false, polyline: false }} />
+                    </FeatureGroup>
+                    {searchCenter && radiusMeters > 0 && <Circle center={mapCenter} radius={radiusMeters} pathOptions={{ color: '#38bdf8', fillColor: '#38bdf8', fillOpacity: 0.1, dashArray: '6,4' }} />}
+                    {candidates.map(c => (
+                        <React.Fragment key={c.rank}>
+                            {c.transmission?.waypoints?.length > 1 && <Polyline positions={c.transmission.waypoints} pathOptions={{ color: selectedCandidate?.rank === c.rank ? '#38bdf8' : '#94a3b8', weight: 2, dashArray: '5,5', opacity: 0.8 }} />}
+                            {c.substation?.lat && <Marker position={[c.substation.lat, c.substation.lon]} icon={substationIcon}><Popup>⚡ {c.substation.name}</Popup></Marker>}
+                            {c.polygon && (
+                                <Polygon positions={c.polygon} eventHandlers={{ click: () => setSelectedCandidate(c) }} pathOptions={{
+                                    color: selectedCandidate?.rank === c.rank ? '#38bdf8' : (c.score >= 70 ? '#10b981' : '#f59e0b'),
+                                    fillOpacity: 0.3, weight: 2
+                                }}><Popup><strong>Site #{c.rank}</strong></Popup></Polygon>
+                            )}
+                            <Marker position={[c.lat, c.lon]} icon={createRankedIcon(c.rank, c.score)} eventHandlers={{ click: () => setSelectedCandidate(c) }} interactive={false} />
+                        </React.Fragment>
+                    ))}
+                </MapContainer>
+            </div>
+
+            {/* Full-Screen Report Overlay */}
+            {isExpanded && report && (
+              <div className="as-report-expanded">
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '1.5rem', position: 'sticky', top: 0, zIndex: 10, background: 'rgba(15, 23, 42, 0.98)', padding: '0.5rem 0' }}>
+                  <button onClick={() => setIsExpanded(false)} className="btn-secondary" style={{ padding: '0.6rem 1rem' }}>
+                    <Minimize2 size={16} /> Close Full Report
+                  </button>
+                </div>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{report}</ReactMarkdown>
+              </div>
+            )}
         </div>
     );
 }
